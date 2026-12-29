@@ -1,0 +1,91 @@
+namespace explorer_shell
+
+test "content indexing stores searchable chunks with file and byte provenance" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        ensure_content_schema(mut db)?
+        let chunks = index_content(mut db, 17, "C:/Docs/notes.txt", "alpha project notes with a uniquequartz marker")?
+        assert chunks == 1
+        let hits = search_content(mut db, "uniquequartz", 10)?
+        assert hits.len() == 1
+        assert hits[0].file_id == 17
+        assert hits[0].path == "C:/Docs/notes.txt"
+        assert hits[0].byte_start == 0
+        assert hits[0].byte_end == 46
+        assert hits[0].body.contains("uniquequartz")
+    }
+}
+
+test "content indexing splits on UTF-8 boundaries and keeps byte offsets" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        ensure_content_schema(mut db)?
+        let content: str = ""
+        for _ in 0..900 {
+            content.push("猫")
+        }
+        content.push(" uniquequartz 終端")
+        let chunks = index_content(mut db, 23, "C:/Docs/unicode.txt", content)?
+        assert chunks > 1
+        let hits = search_content(mut db, "uniquequartz", 10)?
+        assert hits.len() == 1
+        assert hits[0].byte_start > 0
+        assert hits[0].body.contains("uniquequartz")
+        assert hits[0].byte_end <= content.len()
+        assert hits[0].byte_end - hits[0].byte_start == hits[0].body.len()
+    }
+}
+
+test "bounded text extraction rejects malformed UTF-8" {
+    let malformed: [u8] = [255]
+    let decoded: Option<str> = try extract_text(malformed)
+    assert decoded is .None
+}
+
+test "byte payload indexing decodes UTF-8 text before chunking" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        ensure_content_schema(mut db)?
+        let bytes = std.bytes.of_str("markdown payload with uniqueamber")
+        let chunks = index_content_bytes(mut db, 29, "C:/Docs/readme.md", bytes.view_of())?
+        assert chunks == 1
+        let hits = search_content(mut db, "uniqueamber", 10)?
+        assert hits.len() == 1
+        assert hits[0].path == "C:/Docs/readme.md"
+    }
+}
+
+test "re-indexing content replaces stale chunks for the same file" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        ensure_content_schema(mut db)?
+        let _ = index_content(mut db, 31, "C:/Docs/revision.txt", "obsoletequartz content")?
+        let _ = index_content(mut db, 31, "C:/Docs/revision.txt", "currentopal content")?
+        assert search_content(mut db, "obsoletequartz", 10)?.is_empty()
+        let hits = search_content(mut db, "currentopal", 10)?
+        assert hits.len() == 1
+        assert hits[0].path == "C:/Docs/revision.txt"
+    }
+}
+
+test "content indexing refuses oversized input before storing chunks" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        ensure_content_schema(mut db)?
+        let content: str = ""
+        for _ in 0..MAX_CONTENT_BYTES + 1 {
+            content.push("x")
+        }
+        let bytes = std.bytes.of_str(content)
+        let decoded: Option<str> = try extract_text(bytes.view_of())
+        assert decoded is .None
+        let result: Option<u64> = try index_content(mut db, 41, "C:/Docs/large.txt", content)
+        assert result is .None
+        assert search_content(mut db, "xxxxxxxx", 10)?.is_empty()
+    }
+}

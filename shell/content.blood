@@ -1,0 +1,136 @@
+namespace explorer_shell
+
+/// Maximum decoded source size accepted by the first text indexing slice (1 MiB).
+priv const MAX_CONTENT_BYTES: u64 = 1_048_576
+/// Small chunks keep search results and stored provenance bounded (2 KiB).
+priv const MAX_CONTENT_CHUNK_BYTES: u64 = 2_048
+
+@derive(Copy)
+pub enum ContentIndexError {
+    Oversized { bytes: u64, limit: u64 },
+}
+
+pub struct ContentHit {
+    pub file_id: i64,
+    pub path: str,
+    pub byte_start: u64,
+    pub byte_end: u64,
+    pub body: str,
+}
+
+/// Decode a bounded UTF-8 text or Markdown payload. Callers must bound the read
+/// before supplying bytes; this function rejects oversized buffers before decode.
+pub fn extract_text(bytes: [u8]) -> str fails { ContentIndexError, std.Malformed } {
+    if bytes.len() > MAX_CONTENT_BYTES {
+        fail ContentIndexError.Oversized { bytes: bytes.len(), limit: MAX_CONTENT_BYTES }
+    }
+    std.text.from_utf8(bytes.to_vec())?
+}
+
+/// Create the FTS5 chunk store. Search targets the body column; the remaining
+/// columns carry source identity and byte-range provenance for every hit.
+pub fn ensure_content_schema(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS content_fts USING fts5(file_id, path, byte_start, byte_end, body)")?
+    ()
+}
+
+/// Replace all chunks for one file. Chunks end at UTF-8 scalar boundaries and
+/// byte offsets refer to the original decoded file payload.
+pub fn index_content(
+    mut db: bsqlite.Database,
+    file_id: i64,
+    path: str,
+    content: str,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error, ContentIndexError } {
+    if content.len() > MAX_CONTENT_BYTES {
+        fail ContentIndexError.Oversized { bytes: content.len(), limit: MAX_CONTENT_BYTES }
+    }
+    let _ = db.exec_params(
+        "DELETE FROM content_fts WHERE file_id = ?",
+        [bsqlite.OwnedVal.Int(file_id)],
+    )?
+    let start: u64 = 0
+    let chunks: u64 = 0
+    while start < content.len() {
+        let proposed = if content.len() - start > MAX_CONTENT_CHUNK_BYTES {
+            start + MAX_CONTENT_CHUNK_BYTES
+        } else {
+            content.len()
+        }
+        let end = std.text.floor_char_boundary(content, proposed)
+        let body = content[start..end]
+        let _ = db.exec_params(
+            "INSERT INTO content_fts(file_id, path, byte_start, byte_end, body) VALUES(?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.Int(file_id),
+                bsqlite.OwnedVal.Text(std.bytes.of_str(path)),
+                bsqlite.OwnedVal.Int(start.to_i64()),
+                bsqlite.OwnedVal.Int(end.to_i64()),
+                bsqlite.OwnedVal.Text(std.bytes.of_str(body)),
+            ],
+        )?
+        chunks += 1
+        start = end
+    }
+    chunks
+}
+
+/// Decode and index a caller-bounded byte payload as UTF-8 text or Markdown.
+/// Binary formats and archive containers are intentionally outside this slice.
+pub fn index_content_bytes(
+    mut db: bsqlite.Database,
+    file_id: i64,
+    path: str,
+    bytes: [u8],
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error, ContentIndexError, std.Malformed } {
+    let content = extract_text(bytes)?
+    index_content(mut db, file_id, path, content)?
+}
+
+priv fn content_row_i64(row: view bsqlite.OutRow, column: u64) -> i64 {
+    let value = row.vals.get_cloned(column) ?? bsqlite.OwnedVal.Null
+    match value {
+        .Int(number) => number,
+        _ => 0,
+    }
+}
+
+priv fn content_row_text(row: view bsqlite.OutRow, column: u64) -> str fails { std.Malformed } {
+    let value = row.vals.get_cloned(column) ?? bsqlite.OwnedVal.Null
+    match value {
+        .Text(bytes) => std.text.from_utf8(bytes)?,
+        _ => "",
+    }
+}
+
+/// Search FTS5 content and return bounded chunks with source path and byte ranges.
+/// FTS5 query syntax is accepted directly; malformed MATCH expressions surface as
+/// a database error for the caller to report.
+pub fn search_content(
+    mut db: bsqlite.Database,
+    query: str,
+    limit: u64,
+) -> Vec<ContentHit> needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let hits: Vec<ContentHit> = []
+    if query.trim().is_empty() {
+        return hits
+    }
+    let safe_limit = if limit == 0 { 20u64 } else if limit > 100 { 100u64 } else { limit }
+    let rows = db.query_params(
+        "SELECT file_id, path, byte_start, byte_end, body FROM content_fts WHERE body MATCH ?1 ORDER BY rowid LIMIT ?2",
+        [
+            bsqlite.OwnedVal.Text(std.bytes.of_str(query)),
+            bsqlite.OwnedVal.Int(safe_limit.to_i64()),
+        ],
+    )?
+    for row in rows.rows {
+        hits.push(ContentHit {
+            file_id: content_row_i64(row, 0),
+            path: content_row_text(row, 1)?,
+            byte_start: content_row_i64(row, 2).to_u64(),
+            byte_end: content_row_i64(row, 3).to_u64(),
+            body: content_row_text(row, 4)?,
+        })
+    }
+    hits
+}
