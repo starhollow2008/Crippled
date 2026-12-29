@@ -7,6 +7,28 @@ pub fn scan_root(
     root: str,
 ) -> explorer_core.IndexSummary needs { std.sys.Fs } fails { bsqlite.Error } {
     ensure_schema(mut db)?
+    let _ = db.exec_params(
+        "INSERT INTO roots(path, scan_generation, status, indexed_files, errors) VALUES(?, 1, 'scanning', 0, 0) ON CONFLICT(path) DO UPDATE SET scan_generation=scan_generation+1, status='scanning', indexed_files=0, errors=0",
+        [bsqlite.OwnedVal.Text(std.bytes.of_str(root))],
+    )?
+    let root_rows = db.query_params(
+        "SELECT scan_generation FROM roots WHERE path = ?",
+        [bsqlite.OwnedVal.Text(std.bytes.of_str(root))],
+    )?
+    let root_row = root_rows.rows.get_cloned(0) ?? return explorer_core.IndexSummary {
+        root: root.clone(),
+        indexed: 0,
+        errors: 1,
+    }
+    let generation_value = root_row.vals.get_cloned(0) ?? bsqlite.OwnedVal.Null
+    let generation = match generation_value {
+        .Int(value) if value > 0 => value.to_u64(),
+        _ => return explorer_core.IndexSummary {
+            root: root.clone(),
+            indexed: 0,
+            errors: 1,
+        },
+    }
     let options = walk.Options.from_strs([root.clone()])
     options.hidden = true
     options.no_ignore = true
@@ -35,10 +57,37 @@ pub fn scan_root(
             .Symlink => 3u8,
             .Other => 4u8,
         }
-        let _ = index_record(mut db, root, path, name, extension, kind, stat.len, stat.modified.ns)?
+        let _ = index_record_generation(mut db, root, path, name, extension, kind, stat.len, stat.modified.ns, generation)?
         indexed += 1
     }
     errors += walk.Walk.all_errors(walker).len()
+    // A partial traversal cannot prove that unseen paths were deleted. Reconcile only
+    // after a complete walk so transient access errors never erase valid indexed records.
+    if errors == 0 {
+        let _ = db.exec_params(
+            "DELETE FROM file_grams WHERE file_id IN (SELECT id FROM files WHERE root = ? AND scan_generation <> ?)",
+            [
+                bsqlite.OwnedVal.Text(std.bytes.of_str(root)),
+                bsqlite.OwnedVal.Int(generation.to_i64()),
+            ],
+        )?
+        let _ = db.exec_params(
+            "DELETE FROM files WHERE root = ? AND scan_generation <> ?",
+            [
+                bsqlite.OwnedVal.Text(std.bytes.of_str(root)),
+                bsqlite.OwnedVal.Int(generation.to_i64()),
+            ],
+        )?
+    }
+    let _ = db.exec_params(
+        "UPDATE roots SET status = CASE WHEN ? = 0 THEN 'complete' ELSE 'partial' END, indexed_files = ?, errors = ? WHERE path = ?",
+        [
+            bsqlite.OwnedVal.Int(errors.to_i64()),
+            bsqlite.OwnedVal.Int(indexed.to_i64()),
+            bsqlite.OwnedVal.Int(errors.to_i64()),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(root)),
+        ],
+    )?
     explorer_core.IndexSummary {
         root: root.clone(),
         indexed: indexed,

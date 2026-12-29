@@ -23,10 +23,10 @@
 
 ## 0.3 — Reliable filesystem index
 
-- Persist registered roots and per-root scan state.
-- Add scan generations and deletion/rename reconciliation.
-- Move indexing into background jobs with progress, cancellation, pause, and resume.
-- Add filesystem watcher integration and recovery after missed notifications.
+- [x] Persist explicitly indexed roots and per-root scan generation, status, and summary counts.
+- [x] Reconcile deleted paths after a complete error-free scan; retain older records after partial scans.
+- [ ] Move indexing into background jobs with progress, cancellation, pause, and resume.
+- [ ] Add filesystem watcher integration and recovery after missed notifications.
 - Investigate NTFS MFT enumeration for fast initial metadata discovery and USN Change Journal for incremental updates.
 - Add root containment, reparse-point policy, exclusions, and local API authentication.
 - Add benchmarks for 10k, 100k, and 1M paths; measure p50/p95 search latency and indexing throughput.

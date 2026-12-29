@@ -86,6 +86,13 @@ The first runnable milestone is deliberately narrower than the full product:
 
 Full-text extraction, embeddings, vector indexing, reranking, BYOK chat, and MCP are subsequent milestones. Their interfaces must fit the first slice without being required by it.
 
+### Current metadata scan contract
+
+- Calling the explicit index endpoint registers the supplied root in SQLite. Repeated requests reuse the same root row and advance its scan generation; the persisted status moves through `scanning` to `complete` or `partial`.
+- Every file observed during a scan is tagged with that generation. After a walk completes without traversal or metadata errors, records from older generations under that root and their gram rows are deleted.
+- A scan with any reported error keeps older records because an incomplete walk cannot establish that an unseen path was deleted. A later successful scan can reconcile them.
+- The current endpoint waits for the scan to finish and returns its summary. Persisted roots are not yet exposed through a separate management endpoint.
+
 ## Implemented prototype and known gaps
 
 The current Blood prototype implements:
@@ -101,10 +108,10 @@ The current Blood prototype implements:
 
 The following target behaviors are not implemented yet and must not be represented as completed:
 
-- Indexing is currently synchronous. There is no background job queue, pause/resume, or progress stream.
+- Indexing is currently synchronous. There is no background job queue, pause/resume, cancellation, or progress stream.
 - There is no filesystem watcher, USN Change Journal integration, or MFT-based initial enumeration. A user must re-index a root to pick up changes.
-- Re-indexing upserts current entries but does not yet reconcile deleted paths or rename identity.
-- Roots are not yet stored in a dedicated registry with per-root exclusion and containment policies. The HTTP server is loopback-only, but local API authentication and agent-specific permission scopes are still pending.
+- Re-indexing reconciles deleted paths after a complete error-free walk. Rename identity is not preserved; a rename is represented by the new path and the old path is removed during reconciliation.
+- Roots are stored in SQLite with a scan generation, status, and last summary counts. Per-root exclusion and containment policies are not implemented. The HTTP server is loopback-only, but local API authentication and agent-specific permission scopes are still pending.
 - Search currently covers filenames and paths only. FTS5 content indexing, extraction, embeddings, vector search, RAG, and reranking are not implemented.
 - BYOK provider profiles, secret storage, agent runtime, MCP, audit logs, and write-operation approvals are not implemented.
 - Search filters and offset-based pagination are not implemented; the current endpoint has a bounded result limit.

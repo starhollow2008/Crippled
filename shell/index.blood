@@ -4,9 +4,27 @@ namespace explorer_shell
 /// search selective before the final exact `instr` check.
 pub fn ensure_schema(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec_params(
-        "CREATE TABLE IF NOT EXISTS files (id INTEGER PRIMARY KEY, root TEXT NOT NULL, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, name_folded TEXT NOT NULL, path_folded TEXT NOT NULL, extension TEXT NOT NULL, kind INTEGER NOT NULL, size INTEGER NOT NULL, modified_ns INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS files (id INTEGER PRIMARY KEY, root TEXT NOT NULL, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, name_folded TEXT NOT NULL, path_folded TEXT NOT NULL, extension TEXT NOT NULL, kind INTEGER NOT NULL, size INTEGER NOT NULL, modified_ns INTEGER NOT NULL, scan_generation INTEGER NOT NULL DEFAULT 0)",
         [],
     )?
+    let _ = db.exec_params(
+        "ALTER TABLE files ADD COLUMN scan_generation INTEGER NOT NULL DEFAULT 0",
+        [],
+    ) catch {
+        bsqlite.Error.Sql { at: _ } => 0i64,
+        error => fail error,
+    }
+    let _ = db.exec_params(
+        "CREATE TABLE IF NOT EXISTS roots (path TEXT PRIMARY KEY, scan_generation INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'idle', indexed_files INTEGER NOT NULL DEFAULT 0, errors INTEGER NOT NULL DEFAULT 0)",
+        [],
+    )?
+    let _ = db.exec_params(
+        "ALTER TABLE roots ADD COLUMN status TEXT NOT NULL DEFAULT 'idle'",
+        [],
+    ) catch {
+        bsqlite.Error.Sql { at: _ } => 0i64,
+        error => fail error,
+    }
     let _ = db.exec_params(
         "CREATE TABLE IF NOT EXISTS file_grams (file_id INTEGER NOT NULL, width INTEGER NOT NULL, gram TEXT NOT NULL, PRIMARY KEY(file_id, width, gram)) WITHOUT ROWID",
         [],
@@ -48,7 +66,7 @@ pub fn index_record(
     let name_folded = explorer_core.normalize_query(name)
     let path_folded = explorer_core.normalize_query(path)
     let _ = db.exec_params(
-        "INSERT INTO files(root, path, name, name_folded, path_folded, extension, kind, size, modified_ns) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET root=excluded.root, name=excluded.name, name_folded=excluded.name_folded, path_folded=excluded.path_folded, extension=excluded.extension, kind=excluded.kind, size=excluded.size, modified_ns=excluded.modified_ns",
+        "INSERT INTO files(root, path, name, name_folded, path_folded, extension, kind, size, modified_ns) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET root=excluded.root, name=excluded.name, name_folded=excluded.name_folded, path_folded=excluded.path_folded, extension=excluded.extension, kind=excluded.kind, size=excluded.size, modified_ns=excluded.modified_ns, scan_generation=0",
         [
             bsqlite.OwnedVal.Text(std.bytes.of_str(root)),
             bsqlite.OwnedVal.Text(std.bytes.of_str(path)),
@@ -86,5 +104,28 @@ pub fn index_record(
             add_gram(mut db, id, width, gram)?
         }
     }
+    id
+}
+
+/// Assign an indexed record to the active scan after its metadata and grams are refreshed.
+priv fn index_record_generation(
+    mut db: bsqlite.Database,
+    root: str,
+    path: str,
+    name: str,
+    extension: str,
+    kind: u8,
+    size: u64,
+    modified_ns: i64,
+    scan_generation: u64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = index_record(mut db, root, path, name, extension, kind, size, modified_ns)?
+    let _ = db.exec_params(
+        "UPDATE files SET scan_generation = ? WHERE id = ?",
+        [
+            bsqlite.OwnedVal.Int(scan_generation.to_i64()),
+            bsqlite.OwnedVal.Int(id),
+        ],
+    )?
     id
 }

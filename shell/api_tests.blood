@@ -38,3 +38,55 @@ test "loopback API lists a directory with file metadata" {
         assert found_folder
     }
 }
+
+test "explicitly indexed roots and completed scan generations persist" {
+    provide { std.sys.MemFs, Explorer.Local("/crippled-roots.db"), Explorer.Http.App, http.Call.Loopback } {
+        std.sys.Fs.create_dir("/registered-root")?
+        std.sys.write_text("/registered-root/one.txt", "one")?
+        let api = Explorer.Http.Client { base: "http://local" }
+        let first = api.index(explorer_core.RootRequest { path: "/registered-root" })?
+        assert first.indexed >= 1
+        let second = api.index(explorer_core.RootRequest { path: "/registered-root" })?
+        assert second.indexed >= 1
+        let db = bsqlite.Database.open("/crippled-roots.db")?
+        defer bsqlite.Database.close(move db)
+        let roots = db.query("SELECT path, scan_generation, status, indexed_files FROM roots")?
+        assert roots.rows.len() == 1
+        let row = roots.rows[0]
+        let path = row.vals.get_cloned(0) ?? bsqlite.OwnedVal.Null
+        let generation = row.vals.get_cloned(1) ?? bsqlite.OwnedVal.Null
+        let status = row.vals.get_cloned(2) ?? bsqlite.OwnedVal.Null
+        match path {
+            .Text(bytes) => assert std.text.from_utf8(bytes)? == "/registered-root",
+            _ => assert false,
+        }
+        match generation {
+            .Int(value) => assert value == 2,
+            _ => assert false,
+        }
+        match status {
+            .Text(bytes) => assert std.text.from_utf8(bytes)? == "complete",
+            _ => assert false,
+        }
+    }
+}
+
+test "a complete scan removes stale file records and their search grams" {
+    provide { std.sys.MemFs, Explorer.Local("/crippled-reconcile.db"), Explorer.Http.App, http.Call.Loopback } {
+        std.sys.Fs.create_dir("/reconcile-root")?
+        std.sys.write_text("/reconcile-root/present.txt", "present")?
+        {
+            let db = bsqlite.Database.open_rw("/crippled-reconcile.db")?
+            defer bsqlite.Database.close(move db)
+            ensure_schema(mut db)?
+            let _ = index_record(mut db, "/reconcile-root", "/reconcile-root/removed-ghost.txt", "removed-ghost.txt", ".txt", 1u8, 12u64, 0i64)?
+        }
+        let api = Explorer.Http.Client { base: "http://local" }
+        let summary = api.index(explorer_core.RootRequest { path: "/reconcile-root" })?
+        assert summary.indexed >= 1
+        let stale = api.search("removed-ghost", 10)?
+        assert stale.results.is_empty()
+        let present = api.search("present", 10)?
+        assert present.results.len() == 1
+    }
+}
