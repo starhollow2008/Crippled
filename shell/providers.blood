@@ -1,0 +1,110 @@
+namespace explorer_shell
+
+/// Provider configuration and request construction errors.
+@derive(Copy, Eq, Show)
+pub enum ProviderError {
+    EmptyName
+    EmptyModel
+    InvalidEndpoint
+    InsecureEndpoint
+}
+
+/// OpenAI-compatible chat endpoint. The base URL is the API root, usually
+/// ending in `/v1`; local llama.cpp servers use the same request contract.
+pub struct Provider.Profile {
+    pub name: str
+    pub base_url: str
+    pub model: str
+}
+
+/// Construct a profile after checking its URL and transport policy. HTTPS is
+/// required for remote endpoints; cleartext HTTP is limited to loopback hosts.
+pub fn Provider.Profile.new(
+    name: str,
+    move base_url: str,
+    model: str,
+) -> Provider.Profile fails { ProviderError } {
+    if name.trim().is_empty() { fail ProviderError.EmptyName }
+    if model.trim().is_empty() { fail ProviderError.EmptyModel }
+    if base_url.contains("#") { fail ProviderError.InvalidEndpoint }
+    let parsed = try {
+        http.parse_url(base_url)?
+    } catch {
+        _ => fail ProviderError.InvalidEndpoint,
+    }
+    if parsed.target.contains("?") { fail ProviderError.InvalidEndpoint }
+    if parsed.scheme is .Http && !is_loopback_host(parsed.host) {
+        fail ProviderError.InsecureEndpoint
+    }
+    Provider.Profile {
+        name: name.trim(),
+        base_url: trim_trailing_slashes(base_url),
+        model: model.trim(),
+    }
+}
+
+/// OpenAI-compatible chat completions URL for this profile.
+pub fn Provider.Profile.chat_url(profile: Provider.Profile) -> str {
+    "${profile.base_url}/chat/completions"
+}
+
+/// Opaque API key value. It intentionally has no Show, Json, or Eq derivation,
+/// so it cannot be accidentally included in ordinary logs or serialized config.
+pub struct Provider.ApiKey {
+    priv value: str
+}
+
+/// Create an in-memory credential supplied by a credential-store adapter.
+pub fn Provider.ApiKey.new(move value: str) -> Provider.ApiKey {
+    Provider.ApiKey { value }
+}
+
+/// One message in an OpenAI-compatible chat request.
+@derive(std.Json)
+pub struct Provider.ChatMessage {
+    pub role: str
+    pub content: str
+}
+
+@derive(std.Json)
+priv struct ChatRequestBody {
+    pub model: str
+    pub messages: Vec<Provider.ChatMessage>
+    pub stream: bool = false
+}
+
+/// Build a bounded JSON POST request. The credential is applied only to the
+/// Authorization header and is not included in the body or profile metadata.
+/// The caller owns the returned request and must pass it directly to the HTTP
+/// client; do not log its headers or serialize it for diagnostics.
+pub fn Provider.chat_request(
+    move profile: Provider.Profile,
+    mut key: Provider.ApiKey,
+    move messages: Vec<Provider.ChatMessage>,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    defer std.text.zeroize(mut key.value)
+    let url = profile.chat_url()
+    let body = ChatRequestBody {
+        model: profile.model,
+        messages,
+    }
+    let encoded = std.json.encode<ChatRequestBody>(body)
+    defer std.text.zeroize(mut encoded)
+    http.ClientRequest.post(url)
+        .with_header("Accept", "application/json")?
+        .with_bearer(key.value)?
+        .with_json_body(encoded)
+        .with_max_response_bytes(4_194_304)
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+priv fn trim_trailing_slashes(value: str) -> str {
+    let end = value.len()
+    while end > 0 && value.byte(end - 1) == '/' {
+        end -= 1
+    }
+    value[0..end].clone()
+}

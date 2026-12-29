@@ -1,0 +1,40 @@
+namespace explorer_shell
+
+/// Build the stable, read-only MCP tool catalog. Handlers are supplied by the
+/// shell adapter when it is wired into the MCP session.
+pub fn agent_tool_catalog() -> Vec<mcp.Tool> fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    tools.push(read_tool(
+        "roots_list",
+        "List roots explicitly registered with the Explorer Shell.",
+        mcp.Schema.parse(r#"{"type":"object","properties":{},"additionalProperties":false}"#)?,
+    ))
+    tools.push(read_tool(
+        "status_get",
+        "Get shell health and indexing status for registered roots.",
+        mcp.Schema.parse(r#"{"type":"object","properties":{},"additionalProperties":false}"#)?,
+    ))
+    tools.push(read_tool(
+        "search",
+        "Search indexed file names and paths.",
+        mcp.Schema.parse(r#"{"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["query"],"additionalProperties":false}"#)?,
+    ))
+    tools.push(read_tool(
+        "content_search",
+        "Search indexed text content and return matching snippets with source ranges.",
+        mcp.Schema.parse(r#"{"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["query"],"additionalProperties":false}"#)?,
+    ))
+    tools.push(read_tool(
+        "content_read",
+        "Read a bounded text range from a file already admitted by the shell's root policy.",
+        mcp.Schema.parse(r#"{"type":"object","properties":{"path":{"type":"string","minLength":1},"start_byte":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":65536}},"required":["path"],"additionalProperties":false}"#)?,
+    ))
+    tools
+}
+
+priv fn read_tool(move name: str, move description: str, move schema: mcp.Schema) -> mcp.Tool {
+    mcp.Tool.new(move name, move description, move schema).with_annotations(mcp.Tool.Annotations {
+        read_only_hint: .Some(true),
+        destructive_hint: .Some(false),
+    })
+}

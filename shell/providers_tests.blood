@@ -1,0 +1,42 @@
+namespace explorer_shell
+
+test "provider profile accepts secure OpenAI-compatible endpoints" {
+    let profile = Provider.Profile.new("remote", "https://api.example.test/v1", "example-model")?
+    assert profile.name == "remote"
+    assert profile.model == "example-model"
+    assert profile.chat_url() == "https://api.example.test/v1/chat/completions"
+}
+
+test "provider profile accepts loopback llama.cpp HTTP endpoints" {
+    let profile = Provider.Profile.new("local", "http://127.0.0.1:8080/v1", "local-model")?
+    assert profile.chat_url() == "http://127.0.0.1:8080/v1/chat/completions"
+}
+
+test "provider profile rejects cleartext non-loopback endpoints" {
+    assert (try Provider.Profile.new("unsafe", "http://api.example.test/v1", "model")) is .Err(ProviderError.InsecureEndpoint { .. })
+}
+
+test "provider profile rejects unsupported schemes and embedded userinfo" {
+    assert (try Provider.Profile.new("bad-scheme", "ftp://127.0.0.1/v1", "model")) is .Err(ProviderError.InvalidEndpoint)
+    assert (try Provider.Profile.new("userinfo", "https://user:pass@example.test/v1", "model")) is .Err(ProviderError.InvalidEndpoint)
+}
+
+test "provider chat request applies credentials only to the outbound header" {
+    let profile = Provider.Profile.new("local", "http://127.0.0.1:8080/v1", "local-model")?
+    let key = Provider.ApiKey.new("test-secret-token")
+    let request = Provider.chat_request(
+        move profile,
+        mut key,
+        move [Provider.ChatMessage { role: "user", content: "hello" }],
+    )?
+    assert request.url == "http://127.0.0.1:8080/v1/chat/completions"
+    assert request.headers.get("Authorization") == .Some("Bearer test-secret-token")
+    match request.body {
+        .Json { data } => {
+            assert data.contains("local-model")
+            assert data.contains("hello")
+            assert !data.contains("test-secret-token")
+        },
+        _ => assert false,
+    }
+}

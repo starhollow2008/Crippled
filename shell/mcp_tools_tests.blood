@@ -1,0 +1,18 @@
+namespace explorer_shell
+
+test "agent tool catalog exposes the read-only explorer surface" {
+    let tools = agent_tool_catalog()?
+    assert tools.len() == 5
+    assert tools[0].name == "roots_list"
+    assert tools[1].name == "status_get"
+    assert tools[2].name == "search"
+    assert tools[3].name == "content_search"
+    assert tools[4].name == "content_read"
+    assert tools[0].annotations.is_some()
+    assert tools[2].input_schema.as_str().contains("query")
+}
+
+test "agent tool catalog builds a validated MCP catalog" {
+    let catalog = mcp.Catalog.new(tools: agent_tool_catalog()?)?
+    assert mcp.Catalog.tools(catalog).len() == 5
+}
