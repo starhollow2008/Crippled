@@ -19,6 +19,32 @@ pub service Explorer {
     fn index(request: explorer_core.RootRequest) -> explorer_core.IndexSummary
 }
 
+priv fn path_is_within(parent: str, candidate: str) -> bool {
+    let parent_key = explorer_core.normalize_query(parent)
+    let candidate_key = explorer_core.normalize_query(candidate)
+    if parent_key == candidate_key { return true }
+    let separator = if std.path.host_flavor() is std.path.PathFlavor.Windows { "\\" } else { "/" }
+    candidate_key.starts_with("${parent_key}${separator}")
+}
+
+priv fn scan_root_is_allowed(mut db: bsqlite.Database, canonical_root: str) -> bool fails { bsqlite.Error, std.Malformed } {
+    let roots = db.query("SELECT path FROM roots")?
+    for row in roots.rows {
+        let value = row.vals.get_cloned(0) ?? bsqlite.OwnedVal.Null
+        let registered = match value {
+            .Text(bytes) => std.text.from_utf8(bytes)?,
+            _ => continue,
+        }
+        // Exact re-scans are allowed. Ancestor/descendant roots are rejected so
+        // reconciliation cannot delete records belonging to another root.
+        let same_root = explorer_core.normalize_query(registered) == explorer_core.normalize_query(canonical_root)
+        if !same_root && (path_is_within(registered, canonical_root) || path_is_within(canonical_root, registered)) {
+            return false
+        }
+    }
+    true
+}
+
 layer Explorer.Local(move db_path: str): Explorer needs { std.sys.Fs } {
     fn health() -> explorer_core.HealthResponse {
         let db = bsqlite.Database.open(db_path) catch {
@@ -92,6 +118,15 @@ layer Explorer.Local(move db_path: str): Explorer needs { std.sys.Fs } {
     }
 
     fn index(request: explorer_core.RootRequest) -> explorer_core.IndexSummary {
+        let canonical_root = std.sys.Fs.resolve(request.path) catch {
+            _ => return explorer_core.IndexSummary { root: request.path.clone(), indexed: 0, errors: 1 }
+        }
+        let root_stat = std.sys.Fs.stat(canonical_root) catch {
+            _ => return explorer_core.IndexSummary { root: request.path.clone(), indexed: 0, errors: 1 }
+        }
+        if !(root_stat.kind is .Dir) {
+            return explorer_core.IndexSummary { root: request.path.clone(), indexed: 0, errors: 1 }
+        }
         let db = bsqlite.Database.open_rw(db_path) catch {
             _ => return explorer_core.IndexSummary {
                 root: request.path.clone(),
@@ -100,9 +135,13 @@ layer Explorer.Local(move db_path: str): Explorer needs { std.sys.Fs } {
             }
         }
         defer bsqlite.Database.close(move db)
-        scan_root(mut db, request.path.clone()) catch {
+        let allowed = scan_root_is_allowed(mut db, canonical_root) catch { _ => false }
+        if !allowed {
+            return explorer_core.IndexSummary { root: canonical_root, indexed: 0, errors: 1 }
+        }
+        scan_root(mut db, canonical_root) catch {
             _ => explorer_core.IndexSummary {
-                root: request.path.clone(),
+                root: canonical_root,
                 indexed: 0,
                 errors: 1,
             }

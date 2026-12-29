@@ -53,7 +53,7 @@ priv fn add_gram(mut db: bsqlite.Database, file_id: i64, width: u64, gram: str) 
 }
 
 /// Insert or refresh one indexed file and rebuild its small filename/path gram set.
-pub fn index_record(
+priv fn index_record_inner(
     mut db: bsqlite.Database,
     root: str,
     path: str,
@@ -105,6 +105,22 @@ pub fn index_record(
         }
     }
     id
+}
+
+/// Refresh file metadata and its search grams as one atomic database change.
+pub fn index_record(
+    mut db: bsqlite.Database,
+    root: str,
+    path: str,
+    name: str,
+    extension: str,
+    kind: u8,
+    size: u64,
+    modified_ns: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction(|mut tx: bsqlite.Database| -> i64 {
+        index_record_inner(mut tx, root, path, name, extension, kind, size, modified_ns)?
+    })?
 }
 
 /// Assign an indexed record to the active scan after its metadata and grams are refreshed.

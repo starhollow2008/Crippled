@@ -90,3 +90,47 @@ test "a complete scan removes stale file records and their search grams" {
         assert present.results.len() == 1
     }
 }
+
+test "metadata refresh rolls back when rebuilding grams fails" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_rw("/crippled-atomic.db")?
+        defer bsqlite.Database.close(move db)
+        ensure_schema(mut db)?
+        let id = index_record(mut db, "/atomic", "/atomic/old-name.txt", "old-name.txt", ".txt", 1u8, 10u64, 1i64)?
+        let _ = db.exec("CREATE TRIGGER reject_grams BEFORE INSERT ON file_grams BEGIN SELECT RAISE(ABORT, 'forced gram failure'); END")?
+        let refreshed = try index_record(mut db, "/atomic", "/atomic/old-name.txt", "new-name.txt", ".txt", 1u8, 20u64, 2i64)
+        assert refreshed is .Err(_)
+        let file = db.query_params("SELECT name, size FROM files WHERE id = ?", [bsqlite.OwnedVal.Int(id)])?
+        assert file.rows.len() == 1
+        match file.rows[0].vals.get_cloned(0) ?? bsqlite.OwnedVal.Null {
+            .Text(bytes) => assert std.text.from_utf8(bytes)? == "old-name.txt",
+            _ => assert false,
+        }
+        match file.rows[0].vals.get_cloned(1) ?? bsqlite.OwnedVal.Null {
+            .Int(value) => assert value == 10,
+            _ => assert false,
+        }
+        let old_gram = db.query_params("SELECT COUNT(*) FROM file_grams WHERE file_id = ? AND gram = ?", [bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.Text(b"old")])?
+        match old_gram.rows[0].vals.get_cloned(0) ?? bsqlite.OwnedVal.Null {
+            .Int(value) => assert value > 0,
+            _ => assert false,
+        }
+    }
+}
+
+test "registered roots reject overlapping nested scan requests" {
+    provide { std.sys.MemFs, Explorer.Local("/crippled-overlap.db"), Explorer.Http.App, http.Call.Loopback } {
+        std.sys.Fs.create_dir("/overlap-root")?
+        std.sys.Fs.create_dir("/overlap-root/child")?
+        std.sys.write_text("/overlap-root/child/file.txt", "content")?
+        let api = Explorer.Http.Client { base: "http://local" }
+        let first = api.index(explorer_core.RootRequest { path: "/overlap-root" })?
+        assert first.errors == 0
+        let nested = api.index(explorer_core.RootRequest { path: "/overlap-root/child" })?
+        assert nested.errors > 0
+        let db = bsqlite.Database.open("/crippled-overlap.db")?
+        defer bsqlite.Database.close(move db)
+        let roots = db.query("SELECT path FROM roots")?
+        assert roots.rows.len() == 1
+    }
+}
