@@ -1,5 +1,28 @@
 namespace explorer_shell
 
+@derive(std.Json)
+pub struct ContentIndexResponse {
+    pub path: str,
+    pub chunks: u64,
+    pub error: Option<str>,
+}
+
+@derive(std.Json)
+pub struct ContentSearchHit {
+    pub file_id: i64,
+    pub path: str,
+    pub byte_start: u64,
+    pub byte_end: u64,
+    pub body: str,
+}
+
+@derive(std.Json)
+pub struct ContentSearchResponse {
+    pub query: str,
+    pub results: Vec<ContentSearchHit>,
+    pub error: Option<str>,
+}
+
 @derive(http.Api)
 @http.Api(description: "Crippled local Explorer Shell API")
 pub service Explorer {
@@ -17,17 +40,26 @@ pub service Explorer {
     @http.post(path: "/api/v1/index", status: 202)
     @http.body(request)
     fn index(request: explorer_core.RootRequest) -> explorer_core.IndexSummary
+
+    @http.post(path: "/api/v1/content/index")
+    @http.body(request)
+    fn content_index(request: explorer_core.RootRequest) -> ContentIndexResponse
+
+    @http.get(path: "/api/v1/content/search")
+    @http.query_params(q: "q", limit: "limit")
+    fn content_search(q: str, limit: u64) -> ContentSearchResponse
 }
 
 priv fn path_is_within(parent: str, candidate: str) -> bool {
     let parent_key = explorer_core.normalize_query(parent)
     let candidate_key = explorer_core.normalize_query(candidate)
     if parent_key == candidate_key { return true }
-    let separator = if std.path.host_flavor() is std.path.PathFlavor.Windows { "\\" } else { "/" }
+    // Use the canonical path's separator so MemFs and host paths share the same rule.
+    let separator = if parent.contains("\\") { "\\" } else { "/" }
     candidate_key.starts_with("${parent_key}${separator}")
 }
 
-priv fn scan_root_is_allowed(mut db: bsqlite.Database, canonical_root: str) -> bool fails { bsqlite.Error, std.Malformed } {
+priv fn scan_root_is_allowed(mut db: bsqlite.Database, canonical_root: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
     let roots = db.query("SELECT path FROM roots")?
     for row in roots.rows {
         let value = row.vals.get_cloned(0) ?? bsqlite.OwnedVal.Null
@@ -45,9 +77,22 @@ priv fn scan_root_is_allowed(mut db: bsqlite.Database, canonical_root: str) -> b
     true
 }
 
+/// Initial extraction is deliberately limited to common text and source formats.
+/// PDF, Office documents, and OCR need dedicated bounded extractors and remain unsupported.
+priv fn content_extension_supported(path: str) -> bool {
+    let extension = std.text.lower(std.path.extension(path) catch { _ => "" })
+    extension == "txt" || extension == "md" || extension == "markdown" || extension == "log" ||
+    extension == "csv" || extension == "json" || extension == "xml" || extension == "yaml" ||
+    extension == "yml" || extension == "toml" || extension == "ini" || extension == "cfg" ||
+    extension == "html" || extension == "htm" || extension == "css" || extension == "js" ||
+    extension == "ts" || extension == "py" || extension == "rs" || extension == "blood" ||
+    extension == "cs" || extension == "c" || extension == "h" || extension == "cpp" ||
+    extension == "ps1" || extension == "sh"
+}
+
 layer Explorer.Local(move db_path: str): Explorer needs { std.sys.Fs } {
     fn health() -> explorer_core.HealthResponse {
-        let db = bsqlite.Database.open(db_path) catch {
+        let db = bsqlite.Database.open_rw(db_path) catch {
             _ => return explorer_core.HealthResponse {
                 status: "empty",
                 version: "0.1.0",
@@ -55,16 +100,30 @@ layer Explorer.Local(move db_path: str): Explorer needs { std.sys.Fs } {
             }
         }
         defer bsqlite.Database.close(move db)
+        let _ = ensure_schema(mut db) catch {
+            _ => return explorer_core.HealthResponse {
+                status: "empty",
+                version: "0.1.0",
+                indexed_files: 0,
+            }
+        }
+        let _ = ensure_content_schema(mut db) catch {
+            _ => return explorer_core.HealthResponse {
+                status: "empty",
+                version: "0.1.0",
+                indexed_files: 0,
+            }
+        }
         let total = indexed_count(mut db) catch { _ => 0u64 }
         explorer_core.HealthResponse {
-            status: "ready",
+            status: if total == 0 { "empty" } else { "ready" },
             version: "0.1.0",
             indexed_files: total,
         }
     }
 
     fn search(q: str, limit: u64) -> explorer_core.SearchResponse {
-        let db = bsqlite.Database.open(db_path) catch {
+        let db = bsqlite.Database.open_rw(db_path) catch {
             _ => return explorer_core.SearchResponse {
                 query: q.clone(),
                 results: [],
@@ -73,6 +132,18 @@ layer Explorer.Local(move db_path: str): Explorer needs { std.sys.Fs } {
             }
         }
         defer bsqlite.Database.close(move db)
+        let _ = ensure_schema(mut db) catch {
+            _ => return explorer_core.SearchResponse {
+                query: q.clone(), results: [], indexed_files: 0,
+                error: .Some("The metadata index could not be initialized."),
+            }
+        }
+        let _ = ensure_content_schema(mut db) catch {
+            _ => return explorer_core.SearchResponse {
+                query: q.clone(), results: [], indexed_files: 0,
+                error: .Some("The content index could not be initialized."),
+            }
+        }
         search_database(mut db, q, limit) catch {
             _ => explorer_core.SearchResponse {
                 query: q.clone(),
@@ -135,6 +206,16 @@ layer Explorer.Local(move db_path: str): Explorer needs { std.sys.Fs } {
             }
         }
         defer bsqlite.Database.close(move db)
+        let _ = ensure_schema(mut db) catch {
+            _ => return explorer_core.IndexSummary {
+                root: canonical_root, indexed: 0, errors: 1,
+            }
+        }
+        let _ = ensure_content_schema(mut db) catch {
+            _ => return explorer_core.IndexSummary {
+                root: canonical_root, indexed: 0, errors: 1,
+            }
+        }
         let allowed = scan_root_is_allowed(mut db, canonical_root) catch { _ => false }
         if !allowed {
             return explorer_core.IndexSummary { root: canonical_root, indexed: 0, errors: 1 }
@@ -147,4 +228,98 @@ layer Explorer.Local(move db_path: str): Explorer needs { std.sys.Fs } {
             }
         }
     }
+
+    fn content_index(request: explorer_core.RootRequest) -> ContentIndexResponse {
+        let db = bsqlite.Database.open_rw(db_path) catch {
+            _ => return ContentIndexResponse { path: request.path.clone(), chunks: 0, error: .Some("The content index is unavailable.") }
+        }
+        defer bsqlite.Database.close(move db)
+        let _ = ensure_schema(mut db) catch {
+            _ => return ContentIndexResponse { path: request.path.clone(), chunks: 0, error: .Some("The metadata index could not be initialized.") }
+        }
+        let _ = ensure_content_schema(mut db) catch {
+            _ => return ContentIndexResponse { path: request.path.clone(), chunks: 0, error: .Some("The content index could not be initialized.") }
+        }
+        index_registered_file_content(mut db, request.path) catch {
+            _ => ContentIndexResponse { path: request.path.clone(), chunks: 0, error: .Some("The file must be inside a registered root, use a supported text extension, and be at most 1 MiB. PDF, Office documents, and OCR are not supported.") }
+        }
+    }
+
+    fn content_search(q: str, limit: u64) -> ContentSearchResponse {
+        let db = bsqlite.Database.open_rw(db_path) catch {
+            _ => return ContentSearchResponse { query: q.clone(), results: [], error: .Some("The content index is unavailable.") }
+        }
+        defer bsqlite.Database.close(move db)
+        let _ = ensure_schema(mut db) catch {
+            _ => return ContentSearchResponse { query: q.clone(), results: [], error: .Some("The metadata index could not be initialized.") }
+        }
+        let _ = ensure_content_schema(mut db) catch {
+            _ => return ContentSearchResponse { query: q.clone(), results: [], error: .Some("The content index could not be initialized.") }
+        }
+        let hits = search_content(mut db, q, limit) catch {
+            _ => return ContentSearchResponse { query: q.clone(), results: [], error: .Some("Content search failed.") }
+        }
+        let results: Vec<ContentSearchHit> = []
+        for hit in hits {
+            results.push(ContentSearchHit {
+                file_id: hit.file_id,
+                path: hit.path.clone(),
+                byte_start: hit.byte_start,
+                byte_end: hit.byte_end,
+                body: hit.body.clone(),
+            })
+        }
+        ContentSearchResponse { query: q.clone(), results: results, error: .None }
+    }
+}
+
+/// Index one file only after resolving it and a persisted root to canonical paths.
+/// The final open refuses symlinks, and the read loop never accumulates more than 1 MiB.
+priv fn index_registered_file_content(mut db: bsqlite.Database, requested_path: str) -> ContentIndexResponse
+    needs { std.sys.Fs }
+    fails { bsqlite.Error, std.sys.IoError, std.Malformed, ContentIndexError } {
+    let path = std.sys.Fs.resolve(requested_path)?
+    let roots = db.query("SELECT path FROM roots")?
+    let allowed = false
+    for row in roots.rows {
+        let root_text = content_row_text(row, 0)?
+        let root = std.sys.Fs.resolve(root_text) catch { _ => continue }
+        // Use the same canonical containment rule as root registration. The
+        // indexed target must be a descendant, never the root directory itself.
+        if path != root && path_is_within(root, path) { allowed = true }
+    }
+    if !allowed { fail std.Malformed { at: 0 } }
+    let rows = db.query_params(
+        "SELECT id, path FROM files WHERE path_folded = ? AND kind = 1",
+        [bsqlite.OwnedVal.Text(std.bytes.of_str(explorer_core.normalize_query(path)))],
+    )?
+    let row = rows.rows.get_cloned(0) ?? fail std.Malformed { at: 0 }
+    let file_id = content_row_i64(row, 0)
+    if file_id <= 0 { fail std.Malformed { at: 0 } }
+    let indexed_path = content_row_text(row, 1)?
+    if !content_extension_supported(indexed_path) { fail std.Malformed { at: 0 } }
+    let stat = std.sys.Fs.stat(indexed_path)?
+    if !(stat.kind is .File) { fail std.Malformed { at: 0 } }
+    if stat.len > 1_048_576 { fail ContentIndexError.Oversized { bytes: stat.len, limit: 1_048_576 } }
+    let fd = std.sys.Fs.open(indexed_path, .ReadNonBlockNoFollow)?
+    defer { let _ = std.sys.Fs.close(move fd) catch { _ => () } }
+    let opened_size = std.sys.Fs.size(fd)?
+    if opened_size > 1_048_576 { fail ContentIndexError.Oversized { bytes: opened_size, limit: 1_048_576 } }
+    let bytes = std.bytes.Bytes.with_capacity(stat.len)
+    while bytes.len() < 1_048_576 {
+        let remaining = 1_048_576 - bytes.len()
+        let read = std.sys.Fs.read_some_max(fd, mut bytes, remaining)?
+        if read == 0 { break }
+    }
+    let final_size = std.sys.Fs.size(fd)?
+    if final_size > 1_048_576 { fail ContentIndexError.Oversized { bytes: final_size, limit: 1_048_576 } }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let chunks = index_content_bytes(mut db, file_id, indexed_path, bytes.view_of()) catch {
+        error => {
+            let _ = db.exec("ROLLBACK") catch { rollback_error => fail rollback_error }
+            fail error
+        }
+    }
+    let _ = db.exec("COMMIT")?
+    ContentIndexResponse { path: indexed_path, chunks: chunks, error: .None }
 }

@@ -134,3 +134,86 @@ test "registered roots reject overlapping nested scan requests" {
         assert roots.rows.len() == 1
     }
 }
+
+test "content API indexes a registered file and searches its text" {
+    provide { std.sys.MemFs, Explorer.Local("/crippled-content-api.db"), Explorer.Http.App, http.Call.Loopback } {
+        std.sys.Fs.create_dir("/content-root")?
+        std.sys.write_text("/content-root/notes.txt", "project notes contain uniquecontentmarker")?
+        let api = Explorer.Http.Client { base: "http://local" }
+        let indexed = api.index(explorer_core.RootRequest { path: "/content-root" })?
+        assert indexed.indexed >= 1
+        let content_index = api.content_index(explorer_core.RootRequest { path: "/content-root/notes.txt" })?
+        assert content_index.error.is_none()
+        assert content_index.chunks == 1
+        let hits = api.content_search("uniquecontentmarker", 10)?
+        assert hits.error.is_none()
+        assert hits.results.len() == 1
+        assert hits.results[0].path == "/content-root/notes.txt"
+        assert hits.results[0].body.contains("uniquecontentmarker")
+        let alternate_case: Option<str> = try std.sys.Fs.resolve("/CONTENT-ROOT/NOTES.TXT")
+        if alternate_case is .Some(_) {
+            let case_index = api.content_index(explorer_core.RootRequest { path: "/CONTENT-ROOT/NOTES.TXT" })?
+            assert case_index.error.is_none()
+            assert case_index.chunks == 1
+        }
+    }
+}
+
+test "content API rejects paths outside registered roots" {
+    provide { std.sys.MemFs, Explorer.Local("/crippled-content-traversal.db"), Explorer.Http.App, http.Call.Loopback } {
+        std.sys.Fs.create_dir("/allowed-root")?
+        std.sys.Fs.create_dir("/outside-root")?
+        std.sys.write_text("/allowed-root/inside.txt", "inside")?
+        std.sys.write_text("/outside-root/secret.txt", "secretmarker")?
+        let api = Explorer.Http.Client { base: "http://local" }
+        let _ = api.index(explorer_core.RootRequest { path: "/allowed-root" })?
+        let rejected = api.content_index(explorer_core.RootRequest { path: "/outside-root/secret.txt" })?
+        assert rejected.error.is_some()
+        assert rejected.chunks == 0
+    }
+}
+
+test "content API rejects symlink targets outside registered roots when supported" {
+    provide { std.sys.MemFs, Explorer.Local("/crippled-content-symlink.db"), Explorer.Http.App, http.Call.Loopback } {
+        std.sys.Fs.create_dir("/allowed-root")?
+        std.sys.Fs.create_dir("/outside-root")?
+        std.sys.write_text("/allowed-root/inside.txt", "inside")?
+        std.sys.write_text("/outside-root/secret.txt", "secretmarker")?
+        let linked = try std.sys.Fs.symlink("/outside-root/secret.txt", "/allowed-root/escape.txt")
+        if linked is .Ok(_) {
+            let api = Explorer.Http.Client { base: "http://local" }
+            let _ = api.index(explorer_core.RootRequest { path: "/allowed-root" })?
+            let rejected = api.content_index(explorer_core.RootRequest { path: "/allowed-root/escape.txt" })?
+            assert rejected.error.is_some()
+            assert rejected.chunks == 0
+        }
+    }
+}
+
+test "content API rejects unsupported binary and unknown extensions" {
+    provide { std.sys.MemFs, Explorer.Local("/crippled-content-extension.db"), Explorer.Http.App, http.Call.Loopback } {
+        std.sys.Fs.create_dir("/extension-root")?
+        std.sys.write_text("/extension-root/image.png", "valid utf8 but not an image extractor")?
+        std.sys.write_text("/extension-root/unknown.bin", "valid utf8 but unsupported")?
+        let api = Explorer.Http.Client { base: "http://local" }
+        let _ = api.index(explorer_core.RootRequest { path: "/extension-root" })?
+        let image = api.content_index(explorer_core.RootRequest { path: "/extension-root/image.png" })?
+        let unknown = api.content_index(explorer_core.RootRequest { path: "/extension-root/unknown.bin" })?
+        assert image.error.is_some()
+        assert unknown.error.is_some()
+    }
+}
+
+test "content API rejects files larger than one mebibyte" {
+    provide { std.sys.MemFs, Explorer.Local("/crippled-content-oversize.db"), Explorer.Http.App, http.Call.Loopback } {
+        std.sys.Fs.create_dir("/large-root")?
+        let content: str = ""
+        for _ in 0..1_048_577 { content.push("x") }
+        std.sys.write_text("/large-root/large.txt", content)?
+        let api = Explorer.Http.Client { base: "http://local" }
+        let _ = api.index(explorer_core.RootRequest { path: "/large-root" })?
+        let rejected = api.content_index(explorer_core.RootRequest { path: "/large-root/large.txt" })?
+        assert rejected.error.is_some()
+        assert rejected.chunks == 0
+    }
+}
