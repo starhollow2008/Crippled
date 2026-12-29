@@ -1,6 +1,6 @@
 namespace explorer_desktop
 
-/// File presentation modes modeled after the Windows 10 Explorer View menu.
+/// File presentation modes modeled after the Windows Explorer View menu.
 @derive(Copy, Eq)
 pub enum ViewMode {
     Details,
@@ -18,11 +18,69 @@ pub enum SortKey {
     Modified,
 }
 
+/// Single-line Details cells shared by the folder and search result tables.
+pub struct DetailsRowData {
+    pub name: str,
+    pub modified: str,
+    pub kind: str,
+    pub size: str,
+}
+
+/// Fixed metadata columns used by both the Details header and each row.
+/// Name consumes the remaining width.
+pub fn explorer_details_widths() -> [f32; 4] {
+    [20.0, 146.0, 122.0, 78.0]
+}
+
+pub fn format_file_size(size: u64) -> str {
+    if size < 1024u64 { "${size} B" }
+    else if size < 1048576u64 { "${size / 1024u64} KB" }
+    else if size < 1073741824u64 { "${size / 1048576u64} MB" }
+    else { "${size / 1073741824u64} GB" }
+}
+
+pub fn format_modified_ns_local(ns: i64) -> str needs { std.sys.Clock } {
+    let timestamp = std.time.Timestamp { ns }
+    let local = std.time.local(timestamp) catch { _ => std.time.utc(timestamp) }
+    let stamp = "${local}"
+    "${stamp[0..10]} ${stamp[11..16]}"
+}
+
+priv fn details_type(name: str, kind: u8, extension: str) -> str {
+    if kind == 2u8 { "File folder" }
+    else if extension == "png" || extension == "jpg" || extension == "jpeg" || extension == "gif" || extension == "webp" { "${std.text.upper(extension)} image" }
+    else if extension == "mp4" || extension == "mkv" || extension == "mov" || extension == "webm" { "${std.text.upper(extension)} video" }
+    else if extension == "mp3" || extension == "wav" || extension == "flac" || extension == "ogg" { "${std.text.upper(extension)} audio" }
+    else if extension == "exe" || extension == "msi" { "Application" }
+    else if !extension.is_empty() { "${std.text.upper(extension)} file" }
+    else { "File" }
+}
+
+pub fn details_row_from_entry(entry: explorer_core.DirectoryEntry) -> DetailsRowData needs { std.sys.Clock } {
+    let ext = entry_extension(entry.name)
+    DetailsRowData {
+        name: entry.name.clone(),
+        modified: format_modified_ns_local(entry.modified_ns),
+        kind: details_type(entry.name, entry.kind, ext),
+        size: if entry.kind == 2u8 { "" } else { format_file_size(entry.size) },
+    }
+}
+
+pub fn details_row_from_search(hit: explorer_core.SearchHit) -> DetailsRowData needs { std.sys.Clock } {
+    DetailsRowData {
+        name: hit.name.clone(),
+        modified: format_modified_ns_local(hit.modified_ns),
+        kind: details_type(hit.name, hit.kind, hit.extension),
+        size: if hit.kind == 2u8 { "" } else { format_file_size(hit.size) },
+    }
+}
+
 /// One independent navigation tab. The shell remains the owner of indexed state.
 pub struct ExplorerTab {
     pub id: u64,
     pub path: str,
     pub label: str,
+    pub history: NavigationHistory = NavigationHistory {},
 }
 
 /// Returns a user-facing tab label from the final path component.
@@ -75,6 +133,83 @@ pub struct NavigationHistory {
     pub forward: Vec<str> = [],
 }
 
+/// Selection paths are scoped to the current visible listing. The anchor is
+/// also the path used when a single focused item is required by a command.
+pub struct SelectionState {
+    pub paths: Vec<str> = [],
+    pub anchor_path: str = "",
+}
+
+@derive(Copy, Eq)
+pub enum SelectionGesture {
+    Replace,
+    Toggle,
+    Range,
+}
+
+pub fn SelectionState.new() -> SelectionState {
+    SelectionState { paths: [], anchor_path: "" }
+}
+
+/// Applies plain, Ctrl, or Shift selection against the current visible order.
+pub fn SelectionState.select(mut selection: SelectionState, path: str, visible_paths: Vec<str>, gesture: SelectionGesture) {
+    let target_index: Option<u64> = for i in 0..visible_paths.len() {
+        if visible_paths[i] == path { break .Some(i) }
+    } else { .None }
+    if target_index is .None { return }
+    if gesture == SelectionGesture.Range {
+        let anchor_index: Option<u64> = for i in 0..visible_paths.len() {
+            if visible_paths[i] == selection.anchor_path { break .Some(i) }
+        } else { .None }
+        let start = match anchor_index { .Some(i) => i, .None => target_index.unwrap_or(0) }
+        let end = target_index.unwrap_or(start)
+        selection.paths.clear()
+        let low = if start < end { start } else { end }
+        let high = if start > end { start } else { end }
+        for i in low..=high { selection.paths.push(visible_paths[i].clone()) }
+        if anchor_index is .None { selection.anchor_path = path.clone() }
+    } else if gesture == SelectionGesture.Toggle {
+        let existing: Option<u64> = for i in 0..selection.paths.len() {
+            if selection.paths[i] == path { break .Some(i) }
+        } else { .None }
+        if existing is .Some(_) {
+            let remaining: Vec<str> = []
+            for i in 0..selection.paths.len() {
+                if selection.paths[i] != path { remaining.push(selection.paths[i].clone()) }
+            }
+            selection.paths = move remaining
+            if selection.anchor_path == path {
+                selection.anchor_path = if selection.paths.is_empty() { "" } else { selection.paths[0].clone() }
+            }
+        } else {
+            selection.paths.push(path.clone())
+            selection.anchor_path = path.clone()
+        }
+    } else {
+        selection.paths.clear()
+        selection.paths.push(path.clone())
+        selection.anchor_path = path.clone()
+    }
+}
+
+/// Selects all paths in the current visible listing.
+pub fn SelectionState.select_all(mut selection: SelectionState, visible_paths: Vec<str>) {
+    selection.paths = visible_paths.clone()
+    selection.anchor_path = if selection.paths.is_empty() { "" } else { selection.paths[0].clone() }
+}
+
+/// Drops paths that no longer belong to the current listing.
+pub fn SelectionState.retain_visible(mut selection: SelectionState, visible_paths: Vec<str>) {
+    let retained: Vec<str> = []
+    for i in 0..selection.paths.len() {
+        if visible_paths.contains(selection.paths[i].clone()) { retained.push(selection.paths[i].clone()) }
+    }
+    selection.paths = move retained
+    if !visible_paths.contains(selection.anchor_path.clone()) {
+        selection.anchor_path = if selection.paths.is_empty() { "" } else { selection.paths[0].clone() }
+    }
+}
+
 pub fn NavigationHistory.new() -> NavigationHistory {
     NavigationHistory { back: [], forward: [] }
 }
@@ -115,6 +250,29 @@ test "tab labels use the final path component" {
     assert tab_label("C:\\Users\\Star") == "Star"
     assert tab_label("C:/Projects/Crippled") == "Crippled"
     assert tab_label("C:\\") == "C:\\"
+}
+
+test "selection supports replacement, Ctrl toggle, and inclusive Shift range" {
+    let visible: Vec<str> = ["a", "b", "c", "d"]
+    let selection = SelectionState.new()
+    selection.select("b", visible, .Replace)
+    assert selection.paths == ["b"]
+    selection.select("d", visible, .Toggle)
+    assert selection.paths == ["b", "d"]
+    selection.select("b", visible, .Toggle)
+    assert selection.paths == ["d"]
+    selection.select("b", visible, .Replace)
+    selection.select("d", visible, .Range)
+    assert selection.paths == ["b", "c", "d"]
+}
+
+test "select all and visible retention clear stale selection paths" {
+    let selection = SelectionState.new()
+    selection.select_all(["a", "b", "c"])
+    assert selection.paths.len() == 3
+    selection.retain_visible(["b", "c"])
+    assert selection.paths == ["b", "c"]
+    assert selection.anchor_path == "b"
 }
 
 test "directory sorting groups folders and sorts by size in either direction" {

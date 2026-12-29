@@ -1,0 +1,113 @@
+namespace explorer_desktop
+
+test "create-folder dialog validates input and remains open after an error" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/dialog-work")?
+        let dialog = FileOperationDialog.new()
+        dialog.open_create_folder("C:/dialog-work")
+        assert dialog.kind == .CreateFolder
+        let invalid = dialog.submit_file_operation()
+        assert !invalid.success
+        assert dialog.kind == .CreateFolder
+        assert !dialog.message.is_empty()
+        dialog.set_file_operation_input("New folder")
+        let created = dialog.submit_file_operation()
+        assert created.success
+        assert dialog.kind == .Closed
+        assert std.sys.Fs.exists("C:/dialog-work/New folder")?
+
+        dialog.open_create_folder("C:/dialog-work")
+        dialog.set_file_operation_input("cancelled")
+        dialog.cancel_file_operation()
+        assert dialog.kind == .Closed
+        assert !std.sys.Fs.exists("C:/dialog-work/cancelled")?
+    }
+}
+
+test "rename dialog starts with the selected leaf and rejects invalid names" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/dialog-rename")?
+        std.sys.Fs.write("C:/dialog-rename/old.txt", std.bytes.of_str("old"))?
+        let selection = FileSelection.new()
+        selection.add("C:/dialog-rename/old.txt")
+        let dialog = FileOperationDialog.new()
+        assert dialog.open_rename(selection)
+        assert dialog.kind == .Rename
+        assert dialog.input == "old.txt"
+        dialog.set_file_operation_input("bad:name.txt")
+        let invalid = dialog.submit_file_operation()
+        assert !invalid.success
+        assert dialog.kind == .Rename
+        dialog.set_file_operation_input("new.txt")
+        let renamed = dialog.submit_file_operation()
+        assert renamed.success
+        assert dialog.kind == .Closed
+        assert std.sys.Fs.exists("C:/dialog-rename/new.txt")?
+    }
+}
+
+test "copy and move dialogs validate destinations and execute selected operations" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/dialog-source")?
+        std.sys.Fs.make_dir_all("C:/dialog-destination")?
+        std.sys.Fs.write("C:/dialog-source/item.txt", std.bytes.of_str("item"))?
+        let selection = FileSelection.new()
+        selection.add("C:/dialog-source/item.txt")
+        let dialog = FileOperationDialog.new()
+        assert dialog.open_copy(selection)
+        dialog.set_file_operation_input("C:/missing")
+        let invalid_copy = dialog.submit_file_operation()
+        assert !invalid_copy.success
+        assert dialog.kind == .Copy
+        dialog.set_file_operation_input("C:/dialog-destination")
+        let copied = dialog.submit_file_operation()
+        assert copied.success
+        assert std.sys.Fs.exists("C:/dialog-destination/item.txt")?
+
+        let move_selection = FileSelection.new()
+        move_selection.add("C:/dialog-source/item.txt")
+        assert dialog.open_move(move_selection)
+        dialog.set_file_operation_input("C:/dialog-destination")
+        let collision = dialog.submit_file_operation()
+        assert !collision.success
+        assert dialog.kind == .Move
+        dialog.set_file_operation_input("C:/dialog-moved")
+        std.sys.Fs.make_dir_all("C:/dialog-moved")?
+        let moved = dialog.submit_file_operation()
+        assert moved.success
+        assert std.sys.Fs.exists("C:/dialog-moved/item.txt")?
+    }
+}
+
+test "properties dialog is read-only and cancellation clears dialog state" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/dialog-properties")?
+        std.sys.Fs.write("C:/dialog-properties/info.txt", std.bytes.of_str("hello"))?
+        let dialog = FileOperationDialog.new()
+        assert dialog.open_properties("C:/dialog-properties/info.txt")
+        assert dialog.kind == .Properties
+        assert file_operation_heading(dialog.kind) == "Properties"
+        assert dialog.properties is .Some(_)
+        let rejected = dialog.submit_file_operation()
+        assert !rejected.success
+        assert dialog.kind == .Properties
+        dialog.cancel_file_operation()
+        assert dialog.kind == .Closed
+        assert dialog.properties.is_none()
+        assert dialog.message.is_empty()
+        assert !dialog.open_properties("C:/dialog-properties/missing.txt")
+        assert dialog.kind == .Closed
+    }
+}
+
+test "rename requires one selection and copy or move require a nonempty selection" {
+    let dialog = FileOperationDialog.new()
+    let empty = FileSelection.new()
+    assert !dialog.open_rename(empty.clone())
+    assert !dialog.open_copy(empty.clone())
+    assert !dialog.open_move(empty)
+    let multiple = FileSelection.new()
+    multiple.add("C:/one.txt")
+    multiple.add("C:/two.txt")
+    assert !dialog.open_rename(multiple)
+}

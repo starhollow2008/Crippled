@@ -5,7 +5,12 @@ const SHELL_BASE: str = "http://127.0.0.1:47831"
 enum Msg {
     QueryChanged(str),
     PathChanged(str),
+    ToggleAddressEdit,
     Select(str),
+    PointerSelect(str, SelectionGesture),
+    ToggleSelected,
+    SelectAll,
+    MoveSelection(i64, SelectionGesture),
     Navigate(str),
     Back,
     Forward,
@@ -22,19 +27,44 @@ enum Msg {
     SwitchTab(u64),
     CloseTab(u64),
     SetSort(SortKey),
+    CycleSort,
+    CycleView,
     OpenSelected,
+    CreateFolder,
+    RenameSelected,
+    CopySelected,
+    MoveSelected,
+    ShowProperties,
+    FileOperationInputChanged(str),
+    SubmitFileOperation,
+    CancelFileOperation,
+    TogglePreview,
+    ContextMenuOpen(str),
+    ContextMenuClose,
+    ContextMenuSelect(u32),
+    FocusAddress,
+    FocusSearch,
 }
 
 struct State {
     query: str = "",
     current_path: str = "",
+    address_input: str = "",
+    address_editing: bool = false,
+    quick_desktop: str = "",
+    quick_documents: str = "",
+    quick_downloads: str = "",
+    quick_pictures: str = "",
+    quick_music: str = "",
+    quick_videos: str = "",
+    quick_access_warning: str = "",
     status: str = "Checking Explorer Shell...",
     error: str = "",
     indexed_files: u64 = 0,
     results: Vec<explorer_core.SearchHit> = [],
     entries: Vec<explorer_core.DirectoryEntry> = [],
     history: NavigationHistory = NavigationHistory {},
-    selected_path: str = "",
+    selection: SelectionState = SelectionState {},
     show_hidden: bool = false,
     view_mode: ViewMode = ViewMode.Details,
     tabs: Vec<ExplorerTab> = [],
@@ -42,6 +72,9 @@ struct State {
     next_tab_id: u64 = 2,
     sort_key: SortKey = SortKey.Name,
     sort_descending: bool = false,
+    file_dialog: FileOperationDialog = FileOperationDialog.new(),
+    show_preview: bool = true,
+    context_menu: ui.kit.MenuState = ui.kit.MenuState {},
 }
 
 priv fn next_tab_id(s: State) -> u64 {
@@ -50,6 +83,135 @@ priv fn next_tab_id(s: State) -> u64 {
         if s.tabs[i].id == s.active_tab { break (i + 1u64) % s.tabs.len() }
     } else { 0u64 }
     s.tabs[next_index].id
+}
+
+priv fn visible_paths(s: State) -> Vec<str> {
+    let paths: Vec<str> = []
+    if s.query.is_empty() {
+        let sorted = sort_entries(mut s.entries.clone(), s.sort_key, s.sort_descending)
+        for i in 0..sorted.len() {
+            if s.show_hidden || !sorted[i].hidden { paths.push(sorted[i].path.clone()) }
+        }
+    } else {
+        let sorted = sort_results(mut s.results.clone(), s.sort_key, s.sort_descending)
+        for i in 0..sorted.len() { paths.push(sorted[i].path.clone()) }
+    }
+    paths
+}
+
+priv fn selected_size_bytes(s: State) -> u64 {
+    let total = 0u64
+    for path in s.selection.paths {
+        if s.query.is_empty() {
+            for entry in s.entries {
+                if entry.path == path { total += entry.size; break }
+            }
+        } else {
+            for hit in s.results {
+                if hit.path == path { total += hit.size; break }
+            }
+        }
+    }
+    total
+}
+
+priv fn selected_item_details(s: State) -> Option<DetailsRowData> needs { std.sys.Clock } {
+    if s.selection.anchor_path.is_empty() { return .None }
+    if s.query.is_empty() {
+        for i in 0..s.entries.len() {
+            if s.entries[i].path == s.selection.anchor_path {
+                return .Some(details_row_from_entry(s.entries[i]))
+            }
+        }
+    } else {
+        for i in 0..s.results.len() {
+            if s.results[i].path == s.selection.anchor_path {
+                return .Some(details_row_from_search(s.results[i]))
+            }
+        }
+    }
+    .None
+}
+
+priv fn cancel_file_dialog_for_context_change(mut s: State) {
+    s.file_dialog.cancel_file_operation()
+}
+
+priv fn pointer_selection_gesture(mods: ui.Mods) -> SelectionGesture {
+    if mods.shift { .Range }
+    else if mods.ctrl { .Toggle }
+    else { .Replace }
+}
+
+priv fn pointer_selection_reply(path: str, is_folder: bool, event: ui.InputEvent) -> ui.Reply<Msg> {
+    match event.kind {
+        .Down { button: .Left, clicks: 2 } => .Send(if is_folder { .Navigate(path.clone()) } else { .OpenFile(path.clone()) })
+        .Down { button: .Left, .. } => .Send(.PointerSelect(path.clone(), pointer_selection_gesture(event.mods)))
+        .Down { button: .Right, .. } => .Send(.ContextMenuOpen(path.clone()))
+        _ => .Pass
+    }
+}
+
+priv fn file_selection(s: State) -> FileSelection {
+    let selection = FileSelection.new()
+    for path in s.selection.paths { selection.add(path) }
+    selection
+}
+
+priv fn enter_key_message(s: State) -> Option<Msg> {
+    match s.file_dialog.kind {
+        .Closed => .Some(.OpenSelected),
+        .Properties => .None,
+        _ => .Some(.SubmitFileOperation),
+    }
+}
+
+priv fn escape_key_message(s: State) -> Option<Msg> {
+    if s.file_dialog.kind != .Closed { .Some(.CancelFileOperation) }
+    else if s.context_menu.open { .Some(.ContextMenuClose) }
+    else { .None }
+}
+
+priv fn decode_quick_access(json: str) -> Option<Vec<str>> {
+    let paths = std.json.decode<Vec<str>>(json) catch { std.json.Bad { .. } => return .None }
+    if paths.len() != 6 { return .None }
+    .Some(paths)
+}
+
+priv fn resolve_quick_access() -> Option<Vec<str>> needs { std.sys.Process } {
+    let script = r#"
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CrippledKnownFolders {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHGetKnownFolderPath([MarshalAs(UnmanagedType.LPStruct)] Guid id, uint flags, IntPtr token, out IntPtr path);
+    [DllImport("ole32.dll")]
+    private static extern void CoTaskMemFree(IntPtr memory);
+    public static string Get(string id) {
+        IntPtr path = IntPtr.Zero;
+        int hr = SHGetKnownFolderPath(Guid.Parse(id), 0, IntPtr.Zero, out path);
+        if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+        try { return Marshal.PtrToStringUni(path) ?? ""; }
+        finally { if (path != IntPtr.Zero) CoTaskMemFree(path); }
+    }
+}
+'@
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$ids = @('B4BFCC3A-DB2C-424C-B029-7FE99A87C641','FDD39AD0-238F-46AF-ADB4-6C85480369C7','374DE290-123F-4565-9164-39C4925E467B','33E28130-4E1E-4676-835A-98395C3BC3BB','4BD8D571-6D19-48D3-BE97-422220080E43','18989B1D-99B5-455B-841C-AB7C74E4DDFC')
+$paths = @($ids | ForEach-Object { try { [CrippledKnownFolders]::Get($_) } catch { '' } })
+Write-Output (ConvertTo-Json -InputObject $paths -Compress)
+"#
+    let command = std.sys.command("powershell.exe")
+    std.sys.arg(mut command, "-NoProfile")
+    std.sys.arg(mut command, "-NonInteractive")
+    std.sys.arg(mut command, "-Command")
+    std.sys.arg(mut command, script)
+    let output = std.sys.Process.run(command) catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
+    }
+    decode_quick_access(output.stdout)
 }
 
 /// The desktop client can resolve only the loopback address. This deliberately
@@ -149,45 +311,163 @@ priv fn parent_path(path: str) -> str {
     std.path.parent_in(std.path.host_flavor(), path) catch { _ => path.clone() }
 }
 
+priv fn path_breadcrumbs(path: str) -> Vec<str> {
+    let parts = path.replace("/", "\\").split("\\")
+    let crumbs: Vec<str> = []
+    let current = ""
+    for i in 0..parts.len() {
+        if parts[i].is_empty() { continue }
+        if current.is_empty() {
+            current = parts[i].clone()
+        } else {
+            current.push("\\")
+            current.push(parts[i])
+        }
+        crumbs.push(current.clone())
+    }
+    crumbs
+}
+
 priv fn open_file(path: str) -> bool needs { std.sys.Process } {
     let _ = std.sys.Process.run(std.sys.argv_command(["explorer.exe", path.clone()])) catch { _ => return false }
     true
 }
 
-/// Consistent compact Windows 10-style command button used by every Explorer module.
+/// Compact command button used by the Explorer toolbar.
 fn explorer_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
-    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 3.0 }, .Light, move msg)
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 3.0 }, .Dark, move msg)
 }
 
-fn draw(s: State, mut v: ui.View<Msg>) {
-    let t = ui.Theme.light()
-    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(8.0) })
-    let sidebar = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(10.0), border_w: 1.0, border: .Some(t.border) })
-    let title = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
-    let brand = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_BOLD), color: .Some(t.text) })
-    let heading = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
-    let muted = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
-    let field_style = v.style(ui.Style { bg: .Some(t.surface), color: .Some(t.text), border_w: 1.0, border: .Some(t.border), radius: 7.0, pad: ui.Insets.xy(10.0, 6.0) })
-    let result_card = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(10.0, 5.0), border_w: 1.0, border: .Some(t.border) })
-    v.col("app", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: root }) { mut v =>
+fn explorer_nav_item(mut v: ui.View<Msg>, key: str, glyph: str, label: str, selected: bool, move msg: Msg) {
+    let bg = if selected { ui.Color.from_rgb(0x383838u32, 1.0) } else { ui.Color.clear() }
+    let hover = ui.Color.from_rgb(0x303030u32, 1.0)
+    let ink = ui.Color.from_rgb(0xe8e8e8u32, 1.0)
+    let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(hover), color: .Some(ink), pad: ui.Insets.xy(7.0, 3.0), radius: 2.0 })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("nav-glyph", glyph, ui.StyleId.none())
+        v.text("nav-label", label, ui.StyleId.none())
+    }
+}
+
+fn explorer_command_button(mut v: ui.View<Msg>, key: str, glyph: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xe4e4e4u32, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0x383838u32, 1.0)), font: ui.Font.sized(11.5, ui.FACE_REGULAR), pad: ui.Insets.xy(7.0, 4.0), radius: 3.0 })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(30.0), gap: 6.0, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("glyph", glyph, ui.StyleId.none())
+        v.text("label", label, ui.StyleId.none())
+    }
+}
+
+fn explorer_breadcrumb(mut v: ui.View<Msg>, key: str, label: str, path: str, active: bool) {
+    let st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(if active { 0xf0f0f0u32 } else { 0xbdbdbdu32 }, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0x383838u32, 1.0)), pad: ui.Insets.xy(5.0, 3.0), radius: 3.0 })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: st }) { mut v =>
+        v.on_click(.Navigate(path.clone()))
+        v.text("label", label, ui.StyleId.none())
+    }
+}
+
+fn details_sort_label(s: State, key: SortKey, label: str) -> str {
+    if s.sort_key != key { label.clone() }
+    else { "${label} ${if s.sort_descending { "▼" } else { "▲" }}" }
+}
+
+fn sort_key_label(key: SortKey) -> str {
+    match key { .Name => "Name", .Type => "Type", .Size => "Size", .Modified => "Date modified" }
+}
+
+fn view_mode_label(mode: ViewMode) -> str {
+    match mode { .Details => "Details", .List => "List", .Tiles => "Tiles", .LargeIcons => "Icons" }
+}
+
+fn explorer_sort_header(mut v: ui.View<Msg>, key: str, label: str, sort_key: SortKey, s: State, click_style: ui.StyleId, width: ui.Sizing) {
+    v.row(key, ui.Box { w: width, h: .Fill, align: .Center, style: click_style }) { mut v =>
+        v.on_click(.SetSort(sort_key))
+        v.text("label", details_sort_label(s, sort_key, label), ui.StyleId.none())
+    }
+}
+
+fn explorer_details_header(mut v: ui.View<Msg>, s: State, widths: [f32], header_style: ui.StyleId, click_style: ui.StyleId) {
+    v.row("details-header", ui.Box { w: .Fill, h: .Fixed(27.0), style: header_style, align: .Center }) { mut v =>
+        v.spacer("selection-header", .Fixed(widths[0]), .Fill)
+        explorer_sort_header(mut v, "sort-name", "Name", SortKey.Name, s, click_style, .Fill)
+        explorer_sort_header(mut v, "sort-modified", "Date modified", SortKey.Modified, s, click_style, .Fixed(widths[1]))
+        explorer_sort_header(mut v, "sort-type", "Type", SortKey.Type, s, click_style, .Fixed(widths[2]))
+        explorer_sort_header(mut v, "sort-size", "Size", SortKey.Size, s, click_style, .Fixed(widths[3]))
+    }
+}
+
+fn explorer_details_row(mut v: ui.View<Msg>, index: u64, path: str, row: DetailsRowData, selected: bool, widths: [f32], selected_style: ui.StyleId, normal_style: ui.StyleId, name_style: ui.StyleId, meta_style: ui.StyleId) {
+    let style = if selected { selected_style } else { normal_style }
+    let is_folder = row.kind == "File folder"
+    v.row_ix(index, ui.Box { w: .Fill, h: .Fixed(26.0), style, align: .Center }) { mut v =>
+        v.on_input(|move event| pointer_selection_reply(path.clone(), is_folder, event))
+        v.text_box("selection-marker", if selected { "✓" } else { "" }, .Fixed(widths[0]), .Fill, meta_style)
+        v.row("name-cell", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            if row.kind == "File folder" {
+                v.icon("folder-icon", "folder", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { kind: .Symbol, tint: .StyleInk })
+            } else {
+                v.icon("file-icon", path.clone(), ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } })
+            }
+            v.text_box("name", row.name, .Fill, .Fill, name_style)
+        }
+        v.text_box("modified", row.modified, .Fixed(widths[1]), .Fill, meta_style)
+        v.text_box("kind", row.kind, .Fixed(widths[2]), .Fill, meta_style)
+        v.text_box("size", row.size, .Fixed(widths[3]), .Fill, meta_style)
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(0.0) })
+    let toolbar = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(8.0, 3.0) })
+    let selected_row = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x3a3a3au32, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0x454545u32, 1.0)), pad: ui.Insets.xy(4.0, 1.0), corners: .Sharp })
+    let normal_row = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1c1c1cu32, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0x292929u32, 1.0)), pad: ui.Insets.xy(4.0, 1.0), corners: .Sharp })
+    let heading = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.text), text_trim: .Cap })
+    let body = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.text), text_trim: .Cap })
+    let muted = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted), text_trim: .Cap })
+    let field_style = v.style(ui.Style { bg: .Some(t.surface), color: .Some(t.text), border_w: 1.0, border: .Some(t.border), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0) })
+    let column_header = v.style(ui.Style { bg: .Some(t.surface), color: .Some(t.muted), font: ui.Font.sized(11.0, ui.FACE_MEDIUM), text_trim: .Cap, border_w: 1.0, border: .Some(t.border), pad: ui.Insets.xy(4.0, 2.0), corners: .Sharp })
+    let header_click = v.style(ui.Style { hover_bg: .Some(ui.Color.from_rgb(0x303030u32, 1.0)), color: .Some(t.text), font: ui.Font.sized(11.0, ui.FACE_MEDIUM), text_trim: .Cap, pad: ui.Insets.xy(5.0, 2.0) })
+    let details_name = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(12.0, ui.FACE_REGULAR), text_trim: .Cap })
+    let details_meta = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_trim: .Cap })
+    let widths = explorer_details_widths()
+    v.col("app", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root }) { mut v =>
         v.key(.Char { ch: 116u32 }, ui.Mods { ctrl: true }, .NewTab)
         v.key(.Char { ch: 119u32 }, ui.Mods { ctrl: true }, .CloseTab(s.active_tab))
+        v.key(.Char { ch: 97u32 }, ui.Mods { ctrl: true }, .SelectAll)
+        v.key(.Char { ch: 32u32 }, ui.Mods { ctrl: true }, .ToggleSelected)
+        v.key(.Char { ch: 110u32 }, ui.Mods { ctrl: true, shift: true }, .CreateFolder)
+        v.key(.Char { ch: 108u32 }, ui.Mods { ctrl: true }, .FocusAddress)
+        v.key(.Char { ch: 100u32 }, ui.Mods { opt: true }, .FocusAddress)
+        v.key(.Char { ch: 101u32 }, ui.Mods { ctrl: true }, .FocusSearch)
+        v.key(.F { n: 3u8 }, ui.Mods {}, .FocusSearch)
+        v.key(.Enter, ui.Mods { opt: true }, .ShowProperties)
+        v.key(.F { n: 2u8 }, ui.Mods {}, .RenameSelected)
+        v.key(.F { n: 5u8 }, ui.Mods {}, .Refresh)
+        v.key(.Up, ui.Mods {}, .MoveSelection(-1, .Replace))
+        v.key(.Down, ui.Mods {}, .MoveSelection(1, .Replace))
+        v.key(.Up, ui.Mods { shift: true }, .MoveSelection(-1, .Range))
+        v.key(.Down, ui.Mods { shift: true }, .MoveSelection(1, .Range))
+        v.key(.Left, ui.Mods { opt: true }, .Back)
+        v.key(.Right, ui.Mods { opt: true }, .Forward)
+        v.key(.Up, ui.Mods { opt: true }, .Up)
         v.key(.Tab, ui.Mods { ctrl: true }, .SwitchTab(next_tab_id(s)))
-        v.key(.Backspace, ui.Mods {}, .Up)
-        v.key(.Enter, ui.Mods {}, .OpenSelected)
-        v.row("window-heading", ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0 }) { mut v =>
-            v.text("brand", "Crippled", brand)
-            v.text("subtitle", "File Explorer", muted)
-            v.space()
-            v.text("shell-status", s.status, muted)
+        v.key(.Backspace, ui.Mods {}, .Back)
+        if enter_key_message(s) is .Some(message) {
+            v.key(.Enter, ui.Mods {}, message)
         }
-        v.row("tabs", ui.Box { h: .Fixed(30.0), align: .Center, gap: 4.0 }) { mut v =>
-            explorer_button(mut v, "tab-files", "File", .Refresh)
-            explorer_button(mut v, "tab-home", "Home", .Home)
-            explorer_button(mut v, "tab-view", "View", .ToggleHidden)
+        if escape_key_message(s) is .Some(message) {
+            v.key(.Escape, ui.Mods {}, message)
+        }
+        if !s.selection.anchor_path.is_empty() {
+            v.key(.F { n: 10u8 }, ui.Mods { shift: true }, .ContextMenuOpen(s.selection.anchor_path.clone()))
+        }
+        v.row("tabs", ui.Box { h: .Fixed(38.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0, 2.0), style: toolbar }) { mut v =>
             for i in 0..s.tabs.len() {
-                v.row_ix(i, ui.Box { h: .Fixed(26.0), gap: 2.0, align: .Center }) { mut v =>
-                    explorer_button(mut v, "select-tab", if s.tabs[i].id == s.active_tab { "[${s.tabs[i].label}]" } else { s.tabs[i].label }, .SwitchTab(s.tabs[i].id))
+                v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(32.0), gap: 2.0, align: .Center, pad: ui.Insets.xy(10.0, 4.0), style: if s.tabs[i].id == s.active_tab { selected_row } else { normal_row } }) { mut v =>
+                    v.on_click(.SwitchTab(s.tabs[i].id))
+                    v.text("select-tab", s.tabs[i].label, body)
                     if s.tabs.len() > 1 {
                         explorer_button(mut v, "close-tab", "×", .CloseTab(s.tabs[i].id))
                     }
@@ -195,61 +475,98 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             }
             explorer_button(mut v, "new-tab", "+", .NewTab)
             v.space()
-            explorer_button(mut v, "tab-knowledge", "Knowledge", .Refresh)
         }
-        v.row("ribbon", ui.Box { h: .Fixed(38.0), align: .Center, gap: 6.0, style: sidebar }) { mut v =>
+        v.row("navigation", ui.Box { h: .Fixed(44.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 4.0), style: toolbar }) { mut v =>
             explorer_button(mut v, "ribbon-back", "←", .Back)
             explorer_button(mut v, "ribbon-forward", "→", .Forward)
             explorer_button(mut v, "ribbon-up", "↑", .Up)
-            explorer_button(mut v, "ribbon-home", "Home", .Home)
-            v.space()
-            explorer_button(mut v, "ribbon-refresh", "Refresh", .Refresh)
-            explorer_button(mut v, "ribbon-index", "Index folder", .IndexRoot)
-        }
-        v.row("address", ui.Box { h: .Fixed(38.0), gap: 6.0, align: .Center }) { mut v =>
-            v.text("address-label", "Address", muted)
-            v.field("current-path", "Enter folder path", s.current_path, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: field_style }, { move value => .PathChanged(move value) })
-            explorer_button(mut v, "address-go", "Go", .Browse)
-            v.field("query", "Search this PC", s.query, ui.FieldSpec { w: .Fixed(230.0), h: .Fixed(34.0), style: field_style }, { move value => .QueryChanged(move value) })
-            explorer_button(mut v, "search-button", "Search", .Search)
-        }
-        v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-        v.col("sidebar", ui.Box { w: .Fixed(190.0), h: .Fill, gap: 8.0, style: sidebar }) { mut v =>
-            v.text("quick-access", "Quick access", heading)
-            explorer_button(mut v, "nav-desktop", "Desktop", .Home)
-            explorer_button(mut v, "nav-documents", "Documents", .Home)
-            explorer_button(mut v, "nav-downloads", "Downloads", .Home)
-            explorer_button(mut v, "nav-pictures", "Pictures", .Home)
-            ui.kit.divider_h(mut v, "nav-divider", .Light)
-            v.text("this-pc", "This PC", heading)
-            explorer_button(mut v, "nav-current", "Current folder", .Browse)
-            v.space()
-            v.text("knowledge-label", "KNOWLEDGE", heading)
-            v.text("indexed-count", "${s.indexed_files} indexed entries", muted)
-            explorer_button(mut v, "refresh-index", "Refresh index", .Refresh)
-        }
-        v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-            v.row("header", ui.Box { h: .Fixed(38.0), align: .Center }) { mut v =>
-                v.text("page-title", if s.query.is_empty() { s.current_path } else { "Search results" }, title)
-                v.space()
-                v.text("page-status", s.status, muted)
+            explorer_button(mut v, "ribbon-refresh", "↻", .Refresh)
+            if s.address_editing {
+                v.field("current-path", "Enter folder path", s.address_input, ui.FieldSpec { w: .Fill, h: .Fixed(30.0), style: field_style }, { move value => .PathChanged(move value) })
+                v.on_key(.Enter, ui.Mods {}, .Browse)
+                explorer_button(mut v, "address-go", "Go", .Browse)
+            } else {
+                v.row("breadcrumbs", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, gap: 1.0, pad: ui.Insets.xy(4.0, 2.0), style: field_style }) { mut v =>
+                    let crumbs = path_breadcrumbs(s.current_path)
+                    for i in 0..crumbs.len() {
+                        if i > 0 { v.text("breadcrumb-separator", "›", muted) }
+                        let label = if i == 0 && crumbs[i].ends_with(":") { "This PC" } else { tab_label(crumbs[i].clone()) }
+                        explorer_breadcrumb(mut v, "breadcrumb", label, crumbs[i].clone(), i + 1 == crumbs.len())
+                    }
+                    v.space()
+                    explorer_button(mut v, "edit-address", "⌕", .ToggleAddressEdit)
+                }
             }
-            if !s.error.is_empty() {
-                v.text("error", s.error, muted)
+            v.field("query", "Search indexed files", s.query, ui.FieldSpec { w: .Fixed(280.0), h: .Fixed(30.0), style: field_style }, { move value => .QueryChanged(move value) })
+            v.on_key(.Enter, ui.Mods {}, .Search)
+        }
+        v.row("commands", ui.Box { h: .Fixed(40.0), align: .Center, gap: 2.0, pad: ui.Insets.xy(8.0, 3.0), style: toolbar }) { mut v =>
+            explorer_command_button(mut v, "new-folder", "+", "New", .CreateFolder)
+            if !s.selection.paths.is_empty() {
+                explorer_command_button(mut v, "copy-selected", "▢", "Copy to", .CopySelected)
+                explorer_command_button(mut v, "move-selected", "↪", "Move to", .MoveSelected)
             }
-            v.row("results-header", ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
-                v.text("results-title", if s.query.is_empty() { "Folder contents" } else { "Search results" }, heading)
-                v.space()
-                explorer_button(mut v, "view-details", "Details", .SetView(ViewMode.Details))
-                explorer_button(mut v, "view-list", "List", .SetView(ViewMode.List))
-                explorer_button(mut v, "view-tiles", "Tiles", .SetView(ViewMode.Tiles))
-                explorer_button(mut v, "view-icons", "Icons", .SetView(ViewMode.LargeIcons))
-                explorer_button(mut v, "sort-name", "Name", .SetSort(SortKey.Name))
-                explorer_button(mut v, "sort-type", "Type", .SetSort(SortKey.Type))
-                explorer_button(mut v, "sort-size", "Size", .SetSort(SortKey.Size))
-                explorer_button(mut v, "sort-modified", "Date", .SetSort(SortKey.Modified))
-                explorer_button(mut v, "show-hidden", if s.show_hidden { "Hide hidden" } else { "Show hidden" }, .ToggleHidden)
-                v.text("results-count", if s.query.is_empty() { "${s.entries.len()} items" } else { "${s.results.len()} matches" }, muted)
+            if s.selection.paths.len() == 1 {
+                explorer_command_button(mut v, "rename-selected", "✎", "Rename", .RenameSelected)
+                explorer_command_button(mut v, "properties-selected", "ⓘ", "Properties", .ShowProperties)
+            }
+            ui.kit.divider_v(mut v, "commands-divider", .Dark)
+            explorer_command_button(mut v, "sort-name", "↕", "Sort: ${sort_key_label(s.sort_key)}", .CycleSort)
+            explorer_command_button(mut v, "view-details", "☷", "View: ${view_mode_label(s.view_mode)}", .CycleView)
+            explorer_command_button(mut v, "preview-toggle", "▤", if s.show_preview { "Hide details" } else { "Details pane" }, .TogglePreview)
+            explorer_command_button(mut v, "show-hidden", "◉", if s.show_hidden { "Hidden items ✓" } else { "Hidden items" }, .ToggleHidden)
+            v.space()
+            explorer_command_button(mut v, "index-folder", "⌕", "Index folder", .IndexRoot)
+        }
+        if !s.error.is_empty() || !s.quick_access_warning.is_empty() {
+            v.col("messages", ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(10.0, 3.0) }) { mut v =>
+                if !s.error.is_empty() { v.text("error", s.error, muted) }
+                if !s.quick_access_warning.is_empty() { v.text("quick-access-warning", s.quick_access_warning, muted) }
+            }
+        }
+        v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.col("sidebar", ui.Box { w: .Fixed(164.0), h: .Fill, gap: 3.0, pad: ui.Insets.xy(6.0, 8.0) }) { mut v =>
+            explorer_nav_item(mut v, "nav-home", "⌂", "Home", !s.quick_desktop.is_empty() && s.current_path == parent_path(s.quick_desktop.clone()), .Home)
+            ui.kit.divider_h(mut v, "nav-divider", .Dark)
+            if !s.quick_desktop.is_empty() { explorer_nav_item(mut v, "nav-desktop", "▰", "Desktop", s.current_path == s.quick_desktop, .Navigate(s.quick_desktop.clone())) }
+            if !s.quick_downloads.is_empty() { explorer_nav_item(mut v, "nav-downloads", "↓", "Downloads", s.current_path == s.quick_downloads, .Navigate(s.quick_downloads.clone())) }
+            if !s.quick_documents.is_empty() { explorer_nav_item(mut v, "nav-documents", "▤", "Documents", s.current_path == s.quick_documents, .Navigate(s.quick_documents.clone())) }
+            if !s.quick_pictures.is_empty() { explorer_nav_item(mut v, "nav-pictures", "▧", "Pictures", s.current_path == s.quick_pictures, .Navigate(s.quick_pictures.clone())) }
+            if !s.quick_music.is_empty() { explorer_nav_item(mut v, "nav-music", "♫", "Music", s.current_path == s.quick_music, .Navigate(s.quick_music.clone())) }
+            if !s.quick_videos.is_empty() { explorer_nav_item(mut v, "nav-videos", "▷", "Videos", s.current_path == s.quick_videos, .Navigate(s.quick_videos.clone())) }
+            ui.kit.divider_h(mut v, "nav-pc-divider", .Dark)
+            explorer_nav_item(mut v, "nav-this-pc", "▣", "This PC (C:)", s.current_path == "C:\\", .Navigate("C:\\"))
+            v.space()
+        }
+        v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            if s.file_dialog.kind != .Closed {
+                v.col("file-operation-dialog", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.all(10.0), style: toolbar }) { mut v =>
+                    v.text("file-operation-title", file_operation_heading(s.file_dialog.kind), heading)
+                    if s.file_dialog.kind == .Properties {
+                        if s.file_dialog.properties is .Some(properties) {
+                            v.text("file-operation-path", properties.path, muted)
+                            v.text("file-operation-kind", properties.kind, muted)
+                            v.text("file-operation-size", "${properties.size} bytes", muted)
+                            v.text("file-operation-modified", "Modified: ${properties.modified_ns} ns", muted)
+                        }
+                    } else {
+                        let placeholder = match s.file_dialog.kind {
+                            .CreateFolder => "Folder name"
+                            .Rename => "New name"
+                            .Copy | .Move => "Destination folder path"
+                            _ => ""
+                        }
+                        v.field("file-operation-input", placeholder, s.file_dialog.input, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: field_style }, { move value => .FileOperationInputChanged(move value) })
+                    }
+                    if !s.file_dialog.message.is_empty() { v.text("file-operation-message", s.file_dialog.message, muted) }
+                    v.row("file-operation-actions", ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+                        if s.file_dialog.kind != .Properties { explorer_button(mut v, "file-operation-submit", "Apply", .SubmitFileOperation) }
+                        explorer_button(mut v, "file-operation-cancel", if s.file_dialog.kind == .Properties { "Close" } else { "Cancel" }, .CancelFileOperation)
+                    }
+                }
+            }
+            if s.view_mode == ViewMode.Details {
+                explorer_details_header(mut v, s, widths, column_header, header_click)
             }
             v.scroll("results", ui.Box.fill()) { mut v =>
                 if s.query.is_empty() {
@@ -262,38 +579,30 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                         let sorted = sort_entries(mut s.entries.clone(), s.sort_key, s.sort_descending)
                         for i in 0..sorted.len() {
                             if s.show_hidden || !sorted[i].hidden {
-                                let row_height = match s.view_mode { .Details => 34.0, .List => 28.0, .Tiles => 72.0, .LargeIcons => 112.0 }
-                                v.row_ix(i, ui.Box { h: .Fixed(row_height), gap: 12.0, style: result_card, align: .Center }) { mut v =>
-                                    v.on_click(.Select(sorted[i].path.clone()))
-                                    if s.view_mode == ViewMode.LargeIcons {
+                                if s.view_mode == ViewMode.Details {
+                                    explorer_details_row(mut v, i, sorted[i].path.clone(), details_row_from_entry(sorted[i]), s.selection.paths.contains(sorted[i].path.clone()), widths, selected_row, normal_row, details_name, details_meta)
+                                } else {
+                                    let row_height = match s.view_mode { .Details => 26.0, .List => 28.0, .Tiles => 72.0, .LargeIcons => 112.0 }
+                                    v.row_ix(i, ui.Box { h: .Fixed(row_height), gap: 8.0, style: if s.selection.paths.contains(sorted[i].path.clone()) { selected_row } else { normal_row }, align: .Center }) { mut v =>
+                                        let item_path = sorted[i].path.clone()
+                                        let is_folder = sorted[i].kind == 2
+                                        v.on_input(|move event| pointer_selection_reply(item_path.clone(), is_folder, event))
+                                        v.text("selection-marker", if s.selection.paths.contains(sorted[i].path.clone()) { "✓" } else { "" }, muted)
+                                        if s.view_mode == ViewMode.LargeIcons {
                                         v.col("icon-item", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
-                                            v.text("file-icon", if sorted[i].kind == 2 { "📁" } else { "📄" }, title)
+                                            v.text("file-icon", if sorted[i].kind == 2 { "📁" } else { "📄" }, heading)
                                             v.text("name", sorted[i].name, heading)
                                         }
-                                    } else if s.view_mode == ViewMode.List {
+                                        } else if s.view_mode == ViewMode.List {
                                         v.text("list-name", sorted[i].name, heading)
                                         v.space()
                                         v.text("kind", if sorted[i].kind == 2 { "Folder" } else { "File" }, muted)
-                                    } else if s.view_mode == ViewMode.Tiles {
+                                        } else if s.view_mode == ViewMode.Tiles {
                                         v.col("tile", ui.Box { gap: 5.0 }) { mut v =>
                                             v.text("tile-name", sorted[i].name, heading)
                                             v.text("tile-path", sorted[i].path, muted)
                                             v.text("tile-meta", "${sorted[i].size} B  ·  ${if sorted[i].kind == 2 { "Folder" } else { "File" }}", muted)
                                         }
-                                    } else {
-                                        v.col("details", ui.Box { gap: 3.0 }) { mut v =>
-                                            v.text("name", sorted[i].name, heading)
-                                            v.text("path", sorted[i].path, muted)
-                                        }
-                                        v.space()
-                                        v.text("kind", if sorted[i].kind == 2 { "Folder" } else { "File" }, muted)
-                                        v.text("size", "${sorted[i].size} B", muted)
-                                    }
-                                    if s.view_mode != ViewMode.LargeIcons {
-                                        if sorted[i].kind == 2 {
-                                            explorer_button(mut v, "folder-open", "Open", .Navigate(sorted[i].path.clone()))
-                                        } else {
-                                            explorer_button(mut v, "open", "Open", .OpenFile(sorted[i].path.clone()))
                                         }
                                     }
                                 }
@@ -309,66 +618,264 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     } else {
                         let sorted = sort_results(mut s.results.clone(), s.sort_key, s.sort_descending)
                         for i in 0..sorted.len() {
-                            v.row_ix(i, ui.Box { h: .Fixed(if s.view_mode == ViewMode.Tiles { 68.0 } else { 42.0 }), gap: 12.0, style: result_card, align: .Center }) { mut v =>
-                                v.on_click(.Select(sorted[i].path.clone()))
-                                v.col("details", ui.Box { gap: 3.0 }) { mut v =>
-                                    v.text("name", sorted[i].name, heading)
-                                    v.text("path", sorted[i].path, muted)
+                            if s.view_mode == ViewMode.Details {
+                                explorer_details_row(mut v, i, sorted[i].path.clone(), details_row_from_search(sorted[i]), s.selection.paths.contains(sorted[i].path.clone()), widths, selected_row, normal_row, details_name, details_meta)
+                            } else {
+                                let row_height = match s.view_mode { .Details => 26.0, .List => 28.0, .Tiles => 72.0, .LargeIcons => 112.0 }
+                                v.row_ix(i, ui.Box { h: .Fixed(row_height), gap: 8.0, style: if s.selection.paths.contains(sorted[i].path.clone()) { selected_row } else { normal_row }, align: .Center }) { mut v =>
+                                    let item_path = sorted[i].path.clone()
+                                    let is_folder = sorted[i].kind == 2
+                                    v.on_input(|move event| pointer_selection_reply(item_path.clone(), is_folder, event))
+                                    v.text("selection-marker", if s.selection.paths.contains(sorted[i].path.clone()) { "✓" } else { "" }, muted)
+                                    if s.view_mode == ViewMode.LargeIcons {
+                                    v.col("search-icon-item", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                                        v.text("file-icon", "📄", heading)
+                                        v.text("name", sorted[i].name, heading)
+                                    }
+                                    } else if s.view_mode == ViewMode.List {
+                                    v.text("list-name", sorted[i].name, heading)
+                                    v.space()
+                                    v.text("type", sorted[i].extension, muted)
+                                    } else if s.view_mode == ViewMode.Tiles {
+                                    v.col("tile", ui.Box { gap: 5.0 }) { mut v =>
+                                        v.text("tile-name", sorted[i].name, heading)
+                                        v.text("tile-path", sorted[i].path, muted)
+                                        v.text("tile-meta", "${sorted[i].size} B  ·  ${sorted[i].extension}", muted)
+                                    }
+                                    }
                                 }
-                                v.space()
-                                v.text("size", "${sorted[i].size} B", muted)
-                                explorer_button(mut v, "open", "Open", .OpenFile(sorted[i].path.clone()))
                             }
                         }
                     }
                 }
             }
         }
+        if s.show_preview {
+            v.col("preview-pane", ui.Box { w: .Fixed(300.0), h: .Fill, gap: 8.0, pad: ui.Insets.all(12.0), style: toolbar }) { mut v =>
+                v.text("preview-title", "Details", heading)
+                if selected_item_details(s) is .None {
+                    v.text("preview-empty", "Select a file to see its details.", muted)
+                } else {
+                    let .Some(details) = selected_item_details(s) else { return }
+                    let path = s.selection.anchor_path.clone()
+                    v.row("preview-file", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center }) { mut v =>
+                        v.icon("preview-icon", path.clone(), ui.Size { w: 28.0, h: 28.0 }, ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } })
+                        v.text("preview-name", details.name, body)
+                    }
+                    v.text("preview-type", details.kind, muted)
+                    v.text("preview-size", if details.size.is_empty() { "" } else { details.size }, muted)
+                    v.text("preview-modified", "Modified ${details.modified}", muted)
+                    v.text("preview-location", parent_path(path), muted)
+                    if s.selection.paths.len() > 1 { v.text("preview-selected", "${s.selection.paths.len()} selected", muted) }
+                }
+            }
         }
-        v.row("status-bar", ui.Box { h: .Fixed(24.0), align: .Center, gap: 8.0 }) { mut v =>
-            v.text("status-items", "${s.entries.len()} items", muted)
+        let context_entries = file_context_menu(s.selection.paths.len())
+        ui.kit.menu_with(mut v, "context-menu", s.context_menu, context_entries.view_of(), .Dark, ui.kit.MenuConfig { width: 220.0, dismiss_on_outside: true, dismiss_on_escape: true }, .ContextMenuClose, |index| .ContextMenuSelect(index))
+        }
+        v.row("status-bar", ui.Box { h: .Fixed(24.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 2.0), style: toolbar }) { mut v =>
+            v.text("status-items", if s.query.is_empty() { "${visible_paths(s).len()} items" } else { "${visible_paths(s).len()} results" }, muted)
+            if !s.selection.paths.is_empty() { v.text("status-selection", "${s.selection.paths.len()} selected (${format_file_size(selected_size_bytes(s))})", muted) }
             v.space()
-            v.text("status-view", match s.view_mode { .Details => "Details", .List => "List", .Tiles => "Tiles", .LargeIcons => "Large icons" }, muted)
+            v.text("status-view", if s.show_preview { "Details pane" } else { "" }, muted)
         }
     }
 }
 
-fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Env } {
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Env, std.sys.Fs } {
     match move msg {
-        .QueryChanged(query) => s.query = move query,
-        .PathChanged(path) => s.current_path = move path,
-        .Select(path) => s.selected_path = move path,
+        .QueryChanged(query) => {
+            cancel_file_dialog_for_context_change(mut s)
+            s.query = move query
+            s.selection = SelectionState.new()
+        },
+        .PathChanged(path) => {
+            s.address_input = move path
+            s.address_editing = true
+        },
+        .ToggleAddressEdit => {
+            s.address_editing = !s.address_editing
+            if s.address_editing { s.address_input = s.current_path.clone() }
+        },
+        .Select(path) => {
+            cancel_file_dialog_for_context_change(mut s)
+            s.selection.select(path, visible_paths(s), .Replace)
+        },
+        .PointerSelect(path, gesture) => {
+            cancel_file_dialog_for_context_change(mut s)
+            s.selection.select(path, visible_paths(s), gesture)
+        },
+        .CreateFolder => s.file_dialog.open_create_folder(s.current_path.clone()),
+        .RenameSelected => {
+            if !s.file_dialog.open_rename(file_selection(s)) { s.error = "Select one item to rename." }
+        },
+        .CopySelected => {
+            if !s.file_dialog.open_copy(file_selection(s)) { s.error = "Select one or more items to copy." }
+        },
+        .MoveSelected => {
+            if !s.file_dialog.open_move(file_selection(s)) { s.error = "Select one or more items to move." }
+        },
+        .ShowProperties => {
+            if s.selection.anchor_path.is_empty() || !s.file_dialog.open_properties(s.selection.anchor_path.clone()) {
+                s.error = "Select an existing item to view its properties."
+            }
+        },
+        .FileOperationInputChanged(value) => s.file_dialog.set_file_operation_input(value),
+        .SubmitFileOperation => {
+            let result = s.file_dialog.submit_file_operation()
+            if result.success {
+                s.error = ""
+                s.status = result.message
+                if s.query.is_empty() {
+                    match local_list(s.current_path.clone()) {
+                        .Some(listing) => {
+                            s.entries = move listing.entries
+                            s.error = match move listing.error { .Some(error) => error, .None => "" }
+                        },
+                        .None => s.error = "The operation succeeded, but the folder could not be refreshed.",
+                    }
+                } else {
+                    match local_search(s.query.clone()) {
+                        .Some(response) => {
+                            s.results = move response.results
+                            s.error = match move response.error { .Some(error) => error, .None => "" }
+                        },
+                        .None => s.error = "The operation succeeded, but search results could not be refreshed.",
+                    }
+                }
+                s.selection = SelectionState.new()
+            } else {
+                s.error = result.message
+            }
+        },
+        .CancelFileOperation => s.file_dialog.cancel_file_operation(),
+        .ToggleSelected => {
+            cancel_file_dialog_for_context_change(mut s)
+            let path = s.selection.anchor_path.clone()
+            if !path.is_empty() { s.selection.select(path, visible_paths(s), .Toggle) }
+        },
+        .SelectAll => {
+            cancel_file_dialog_for_context_change(mut s)
+            s.selection.select_all(visible_paths(s))
+        },
+        .MoveSelection(delta, gesture) => {
+            cancel_file_dialog_for_context_change(mut s)
+            let paths = visible_paths(s)
+            if !paths.is_empty() {
+                let current: Option<u64> = for i in 0..paths.len() {
+                    if paths[i] == s.selection.anchor_path { break .Some(i) }
+                } else { .None }
+                let target = match current {
+                    .Some(i) => if delta > 0 { if i + 1 < paths.len() { i + 1 } else { i } } else if i > 0 { i - 1 } else { i }
+                    .None => if delta > 0 { 0u64 } else { paths.len() - 1u64 }
+                }
+                s.selection.select(paths[target].clone(), paths, gesture)
+            }
+        },
         .SetView(mode) => s.view_mode = mode,
+        .TogglePreview => s.show_preview = !s.show_preview,
+        .ContextMenuOpen(path) => {
+            if !path.is_empty() {
+                cancel_file_dialog_for_context_change(mut s)
+                if !s.selection.paths.contains(path.clone()) {
+                    s.selection.select(path, visible_paths(s), .Replace)
+                }
+                s.context_menu.set_open(true)
+                let entries = file_context_menu(s.selection.paths.len())
+                s.context_menu.move_first(entries.view_of())
+            }
+        },
+        .ContextMenuClose => s.context_menu.close(),
+        .FocusAddress => {
+            s.address_editing = true
+            s.address_input = s.current_path.clone()
+            cmds.focus(ui.key("app").child("navigation").child("current-path"))
+        },
+        .FocusSearch => cmds.focus(ui.key("app").child("navigation").child("query")),
+        .ContextMenuSelect(index) => {
+            s.context_menu.close()
+            if index == 0u32 {
+                let selected = s.selection.anchor_path.clone()
+                if !selected.is_empty() {
+                    let is_folder = for i in 0..s.entries.len() { if s.entries[i].path == selected { break s.entries[i].kind == 2 } } else { false }
+                    if is_folder {
+                        s.history.visit(s.current_path.clone(), selected.clone())
+                        s.current_path = selected.clone()
+                        s.address_input = selected.clone()
+                        s.query = ""
+                        s.selection = SelectionState.new()
+                        match local_list(selected) { .Some(listing) => { s.entries = move listing.entries; s.error = match move listing.error { .Some(error) => error, .None => "" } }, .None => s.error = "Could not open that folder." }
+                    } else if !open_file(selected) { s.error = "Windows could not open that file." }
+                }
+            } else {
+                match command_from_menu_index(index.to_u64()) {
+                    .Some(.Rename) => { if !s.file_dialog.open_rename(file_selection(s)) { s.error = "Select one item to rename." } },
+                    .Some(.NewFolder) => s.file_dialog.open_create_folder(s.current_path.clone()),
+                    .Some(.Copy) => { if !s.file_dialog.open_copy(file_selection(s)) { s.error = "Select one or more items to copy." } },
+                    .Some(.Move) => { if !s.file_dialog.open_move(file_selection(s)) { s.error = "Select one or more items to move." } },
+                    .Some(.Properties) => { if s.selection.anchor_path.is_empty() || !s.file_dialog.open_properties(s.selection.anchor_path.clone()) { s.error = "Select an existing item to view its properties." } },
+                    _ => (),
+                }
+            }
+        },
         .SetSort(key) => {
             if s.sort_key == key { s.sort_descending = !s.sort_descending }
             else { s.sort_key = key; s.sort_descending = false }
         },
-        .ToggleHidden => s.show_hidden = !s.show_hidden,
+        .CycleSort => {
+            s.sort_key = match s.sort_key { .Name => .Modified, .Modified => .Type, .Type => .Size, .Size => .Name }
+            s.sort_descending = false
+        },
+        .CycleView => {
+            s.view_mode = match s.view_mode { .Details => .List, .List => .Tiles, .Tiles => .LargeIcons, .LargeIcons => .Details }
+        },
+        .ToggleHidden => {
+            s.show_hidden = !s.show_hidden
+            if !s.show_hidden {
+                s.selection.retain_visible(visible_paths(s))
+                s.file_dialog.cancel_file_operation()
+            }
+        },
         .NewTab => {
+            cancel_file_dialog_for_context_change(mut s)
+            for i in 0..s.tabs.len() {
+                if s.tabs[i].id == s.active_tab {
+                    s.tabs[i].path = s.current_path.clone()
+                    s.tabs[i].label = tab_label(s.current_path)
+                    s.tabs[i].history = NavigationHistory { back: s.history.back.clone(), forward: s.history.forward.clone() }
+                }
+            }
             let id = s.next_tab_id
             s.next_tab_id += 1
             let path = s.current_path.clone()
-            s.tabs.push(ExplorerTab { id, path: path.clone(), label: tab_label(path.clone()) })
+            s.tabs.push(ExplorerTab { id, path: path.clone(), label: tab_label(path) })
             s.active_tab = id
-            s.selected_path = ""
+            s.selection = SelectionState.new()
         },
         .SwitchTab(id) => {
             if id != s.active_tab {
+                cancel_file_dialog_for_context_change(mut s)
                 for i in 0..s.tabs.len() {
                     if s.tabs[i].id == s.active_tab {
                         s.tabs[i].path = s.current_path.clone()
                         s.tabs[i].label = tab_label(s.current_path.clone())
+                        s.tabs[i].history = NavigationHistory { back: s.history.back.clone(), forward: s.history.forward.clone() }
                     }
                 }
                 for i in 0..s.tabs.len() {
                     if s.tabs[i].id == id {
                         s.active_tab = id
                         s.current_path = s.tabs[i].path.clone()
+                        s.address_input = s.current_path.clone()
                         s.query = ""
-                        s.selected_path = ""
-                        s.history = NavigationHistory {}
+                        s.selection = SelectionState.new()
+                        s.history = NavigationHistory { back: s.tabs[i].history.back.clone(), forward: s.tabs[i].history.forward.clone() }
                         match local_list(s.current_path.clone()) {
-                            .Some(listing) => { s.entries = move listing.entries; s.error = ""; s.status = "Connected" },
+                            .Some(listing) => {
+                                s.entries = move listing.entries
+                                s.error = match move listing.error { .Some(error) => error, .None => "" }
+                                s.status = "Connected"
+                            },
                             .None => { s.status = "Offline"; s.error = "Could not reach Explorer Shell." },
                         }
                     }
@@ -377,6 +884,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         },
         .CloseTab(id) => {
             if s.tabs.len() > 1 {
+                cancel_file_dialog_for_context_change(mut s)
                 for i in 0..s.tabs.len() {
                     if s.tabs[i].id == id {
                         try { let _ = s.tabs.remove(i)? } catch { NotFound {} => s.error = "The tab is no longer available." }
@@ -386,28 +894,39 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 if s.active_tab == id {
                     s.active_tab = s.tabs[0].id
                     s.current_path = s.tabs[0].path.clone()
+                    s.address_input = s.current_path.clone()
                     s.query = ""
-                    s.selected_path = ""
-                    s.history = NavigationHistory {}
+                    s.selection = SelectionState.new()
+                    s.history = NavigationHistory { back: s.tabs[0].history.back.clone(), forward: s.tabs[0].history.forward.clone() }
                     match local_list(s.current_path.clone()) {
-                        .Some(listing) => s.entries = move listing.entries,
+                        .Some(listing) => {
+                            s.entries = move listing.entries
+                            s.error = match move listing.error { .Some(error) => error, .None => "" }
+                        },
                         .None => (),
                     }
                 }
             }
         },
         .OpenSelected => {
-            if !s.selected_path.is_empty() {
-                let selected = s.selected_path.clone()
+            if !s.selection.anchor_path.is_empty() {
+                let selected = s.selection.anchor_path.clone()
                 let is_folder = for i in 0..s.entries.len() {
                     if s.entries[i].path == selected { break s.entries[i].kind == 2 }
                 } else { false }
                 if is_folder {
+                    cancel_file_dialog_for_context_change(mut s)
                     s.history.visit(s.current_path.clone(), selected.clone())
                     s.current_path = selected
+                    s.address_input = s.current_path.clone()
+                    for i in 0..s.tabs.len() { if s.tabs[i].id == s.active_tab { s.tabs[i].path = s.current_path.clone(); s.tabs[i].label = tab_label(s.current_path.clone()) } }
                     s.query = ""
+                    s.selection = SelectionState.new()
                     match local_list(s.current_path.clone()) {
-                        .Some(listing) => s.entries = move listing.entries,
+                        .Some(listing) => {
+                            s.entries = move listing.entries
+                            s.error = match move listing.error { .Some(error) => error, .None => "" }
+                        },
                         .None => (),
                     }
                 } else if open_file(selected) {
@@ -418,43 +937,64 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             }
         },
         .Home => {
+            cancel_file_dialog_for_context_change(mut s)
             let home = std.sys.Env.var("USERPROFILE") ?? "C:\\"
             s.history.visit(s.current_path.clone(), home.clone())
             s.current_path = home
+            s.address_input = s.current_path.clone()
             for i in 0..s.tabs.len() { if s.tabs[i].id == s.active_tab { s.tabs[i].path = s.current_path.clone(); s.tabs[i].label = tab_label(s.current_path.clone()) } }
             s.query = ""
+            s.selection = SelectionState.new()
             match local_list(s.current_path.clone()) {
-                .Some(listing) => s.entries = move listing.entries,
+                .Some(listing) => {
+                    s.entries = move listing.entries
+                    s.error = match move listing.error { .Some(error) => error, .None => "" }
+                },
                 .None => (),
             }
         },
         .Back => {
             if s.history.go_back(s.current_path.clone()) is .Some(path) {
+                cancel_file_dialog_for_context_change(mut s)
                 s.current_path = move path
+                s.address_input = s.current_path.clone()
                 for i in 0..s.tabs.len() { if s.tabs[i].id == s.active_tab { s.tabs[i].path = s.current_path.clone(); s.tabs[i].label = tab_label(s.current_path.clone()) } }
                 s.query = ""
+                s.selection = SelectionState.new()
                 match local_list(s.current_path.clone()) {
-                    .Some(listing) => s.entries = move listing.entries,
+                    .Some(listing) => {
+                        s.entries = move listing.entries
+                        s.error = match move listing.error { .Some(error) => error, .None => "" }
+                    },
                     .None => (),
                 }
             }
         },
         .Forward => {
             if s.history.go_forward(s.current_path.clone()) is .Some(path) {
+                cancel_file_dialog_for_context_change(mut s)
                 s.current_path = move path
+                s.address_input = s.current_path.clone()
                 for i in 0..s.tabs.len() { if s.tabs[i].id == s.active_tab { s.tabs[i].path = s.current_path.clone(); s.tabs[i].label = tab_label(s.current_path.clone()) } }
                 s.query = ""
+                s.selection = SelectionState.new()
                 match local_list(s.current_path.clone()) {
-                    .Some(listing) => s.entries = move listing.entries,
+                    .Some(listing) => {
+                        s.entries = move listing.entries
+                        s.error = match move listing.error { .Some(error) => error, .None => "" }
+                    },
                     .None => (),
                 }
             }
         },
         .Navigate(path) => {
+            cancel_file_dialog_for_context_change(mut s)
             s.history.visit(s.current_path.clone(), path.clone())
             s.current_path = move path
+            s.address_input = s.current_path.clone()
             for i in 0..s.tabs.len() { if s.tabs[i].id == s.active_tab { s.tabs[i].path = s.current_path.clone(); s.tabs[i].label = tab_label(s.current_path.clone()) } }
             s.query = ""
+            s.selection = SelectionState.new()
             s.status = "Loading folder..."
             match local_list(s.current_path.clone()) {
                 .Some(listing) => {
@@ -469,10 +1009,16 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             }
         },
         .Browse => {
-            if s.current_path.is_empty() {
+            if s.address_input.is_empty() {
                 s.error = "Enter an absolute folder path first."
             } else {
-                s.history.visit(s.current_path.clone(), s.current_path.clone())
+                cancel_file_dialog_for_context_change(mut s)
+                let target = s.address_input.clone()
+                s.history.visit(s.current_path.clone(), target.clone())
+                s.current_path = target
+                s.address_editing = false
+                for i in 0..s.tabs.len() { if s.tabs[i].id == s.active_tab { s.tabs[i].path = s.current_path.clone(); s.tabs[i].label = tab_label(s.current_path.clone()) } }
+                s.selection = SelectionState.new()
                 s.status = "Loading folder..."
                 match local_list(s.current_path.clone()) {
                     .Some(listing) => {
@@ -490,9 +1036,13 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .Up => {
             let parent = parent_path(s.current_path.clone())
             if parent != s.current_path {
+                cancel_file_dialog_for_context_change(mut s)
+                s.history.visit(s.current_path.clone(), parent.clone())
                 s.current_path = move parent
+                s.address_input = s.current_path.clone()
                 for i in 0..s.tabs.len() { if s.tabs[i].id == s.active_tab { s.tabs[i].path = s.current_path.clone(); s.tabs[i].label = tab_label(s.current_path.clone()) } }
                 s.query = ""
+                s.selection = SelectionState.new()
                 match local_list(s.current_path.clone()) {
                     .Some(listing) => {
                         s.entries = move listing.entries
@@ -514,6 +1064,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             }
         },
         .Refresh => {
+                cancel_file_dialog_for_context_change(mut s)
+            s.selection = SelectionState.new()
             s.status = "Connecting..."
             match local_health() {
                 .Some(health) => {
@@ -522,12 +1074,18 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                     s.error = ""
                     if s.query.is_empty() {
                         match local_list(s.current_path.clone()) {
-                            .Some(listing) => s.entries = move listing.entries,
+                            .Some(listing) => {
+                                s.entries = move listing.entries
+                                s.error = match move listing.error { .Some(error) => error, .None => "" }
+                            },
                             .None => (),
                         }
                     } else {
                         match local_search(s.query.clone()) {
-                            .Some(response) => s.results = move response.results,
+                            .Some(response) => {
+                                s.results = move response.results
+                                s.error = match move response.error { .Some(error) => error, .None => "" }
+                            },
                             .None => (),
                         }
                     }
@@ -539,6 +1097,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             }
         },
         .Search => {
+            cancel_file_dialog_for_context_change(mut s)
+            s.selection = SelectionState.new()
             if s.query.is_empty() {
                 match local_list(s.current_path.clone()) {
                     .Some(listing) => {
@@ -568,6 +1128,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             }
         },
         .IndexRoot => {
+            cancel_file_dialog_for_context_change(mut s)
+            s.selection = SelectionState.new()
             if s.current_path.is_empty() {
                 s.error = "Enter an absolute folder path first."
             } else {
@@ -582,12 +1144,18 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                         }
                         if s.query.is_empty() {
                             match local_list(s.current_path.clone()) {
-                                .Some(listing) => s.entries = move listing.entries,
+                                .Some(listing) => {
+                                    s.entries = move listing.entries
+                                    s.error = match move listing.error { .Some(error) => error, .None => "" }
+                                },
                                 .None => (),
                             }
                         } else {
                             match local_search(s.query.clone()) {
-                                .Some(response) => s.results = move response.results,
+                                .Some(response) => {
+                                    s.results = move response.results
+                                    s.error = match move response.error { .Some(error) => error, .None => "" }
+                                },
                                 .None => (),
                             }
                         }
@@ -608,7 +1176,22 @@ pub fn main() -> u8 {
         let state = State {}
         let home = std.sys.Env.var("USERPROFILE") ?? "C:\\"
         state.current_path = home.clone()
-        state.tabs.push(ExplorerTab { id: 1, path: home.clone(), label: tab_label(home.clone()) })
+        state.address_input = home.clone()
+        match resolve_quick_access() {
+            .Some(paths) => {
+                state.quick_desktop = paths[0].clone()
+                state.quick_documents = paths[1].clone()
+                state.quick_downloads = paths[2].clone()
+                state.quick_pictures = paths[3].clone()
+                state.quick_music = paths[4].clone()
+                state.quick_videos = paths[5].clone()
+                if paths[0].is_empty() || paths[1].is_empty() || paths[2].is_empty() || paths[3].is_empty() || paths[4].is_empty() || paths[5].is_empty() {
+                    state.quick_access_warning = "Windows could not resolve every Quick Access folder. Unavailable shortcuts are hidden."
+                }
+            },
+            .None => state.quick_access_warning = "Windows could not resolve one or more Quick Access folders.",
+        }
+        state.tabs.push(ExplorerTab { id: 1, path: home.clone(), label: tab_label(home) })
         let initial = local_health()
         match initial {
             .Some(health) => {

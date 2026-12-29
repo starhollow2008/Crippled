@@ -11,14 +11,16 @@
 - Native Blood desktop UI and loopback client.
 - Core, shell, API, and UI tests.
 
-## 0.2 — Windows 10 Explorer shell
+## 0.2 — Windows 11 Explorer shell
 
 - Modular model/navigation/view/command/platform layers.
 - Back/forward history, multi-tab locations, address bar, Quick access and This PC navigation.
 - Details, list, tiles and icon views; stable sorting, multi-selection and hidden-file visibility.
-- Selection-aware create, rename, copy, cut, paste, delete, properties and open/reveal commands.
-- Context menus, keyboard shortcuts, drag/drop, previews, drive/known-folder enumeration and shell icons.
-- Windows 10-style ribbon tabs and status bar; avoid the Windows 11 command-bar interaction model.
+- Selection-aware create, rename, copy-to, move-to, properties and open commands.
+- Compact folder tabs, breadcrumb/address/search, contextual command bar, flat navigation, Details/List/Tiles/Icons, multi-selection and sortable columns.
+- In-app right-click/Shift+F10 context menu and keyboard navigation; metadata Details pane.
+- Native Shell context menus, image/video thumbnails, drive enumeration, drag/drop, Recycle Bin and file clipboard formats remain platform-adapter work.
+- Match the supplied Windows 11 command-bar interaction model; do not reintroduce the old File/Home/View ribbon.
 - Use virtual lists for large directories and keep navigation independent of indexing/model state.
 
 ## 0.3 — Reliable filesystem index

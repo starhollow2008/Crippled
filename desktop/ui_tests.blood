@@ -1,14 +1,31 @@
 namespace explorer_desktop
 
+test "details header and rows share fixed metadata column widths" {
+    let widths = explorer_details_widths()
+    assert widths.len() == 4
+    assert widths[0] == 20.0
+    assert widths[1] == 146.0
+    assert widths[2] == 122.0
+    assert widths[3] == 78.0
+    let metadata_width = widths[1] + widths[2] + widths[3]
+    assert metadata_width == 346.0
+}
+
+test "breadcrumb segments accumulate absolute Windows paths" {
+    let crumbs = path_breadcrumbs("C:\\Users\\Star\\Crippled\\dist")
+    assert crumbs == ["C:", "C:\\Users", "C:\\Users\\Star", "C:\\Users\\Star\\Crippled", "C:\\Users\\Star\\Crippled\\dist"]
+}
+
 test "explorer scene renders its file browser" {
     let state = State {}
     let scene = ui.Scene.open<Msg>(64, 1280.0, 820.0)
     scene.prefer(.Instant)
     let shell = ui.Window.headless(.Dark)
-    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    provide { std.sys.Host } {
+        let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    }
     assert scene.slab.v.decl.len() > 0
 }
-
 test "typing in the search field updates query state without a network request" {
     let state = State {}
     let scene = ui.Scene.open<Msg>(64, 1280.0, 820.0)
@@ -18,13 +35,14 @@ test "typing in the search field updates query state without a network request" 
     assert state.query == "fluid"
 }
 
-test "typing a folder path updates current navigation state" {
+test "typing a folder path updates the address field without navigating" {
     let state = State {}
     let scene = ui.Scene.open<Msg>(64, 1280.0, 820.0)
     provide { std.sys.Host } {
         ui.dispatch_with(mut scene, mut state, .PathChanged("C:/Projects"), draw, on)
     }
-    assert state.current_path == "C:/Projects"
+    assert state.address_input == "C:/Projects"
+    assert state.current_path.is_empty()
 }
 
 test "new tab starts at the current folder and becomes active" {
@@ -37,6 +55,18 @@ test "new tab starts at the current folder and becomes active" {
     assert state.tabs.len() == 2
     assert state.active_tab == 2
     assert state.tabs[1].path == "C:/Projects"
+}
+
+test "new tab saves the outgoing tab navigation history" {
+    let state = State {}
+    state.current_path = "C:/Projects/Crippled"
+    state.history.visit("C:/Projects", "C:/Projects/Crippled")
+    state.tabs.push(ExplorerTab { id: 1, path: "C:/Projects/Crippled", label: "Crippled" })
+    provide { std.sys.Host } {
+        ui.dispatch_with(mut ui.Scene.open<Msg>(64, 1280.0, 820.0), mut state, .NewTab, draw, on)
+    }
+    assert state.tabs[0].history.back == ["C:/Projects"]
+    assert state.tabs[1].history.back.is_empty()
 }
 
 test "selecting a sort column changes sort direction on repeated activation" {
@@ -62,4 +92,220 @@ test "closing an inactive tab preserves the active tab" {
     assert state.tabs.len() == 1
     assert state.active_tab == 1
     assert state.current_path == "C:/Projects"
+}
+
+test "Ctrl+A selection uses the visible folder entries" {
+    let state = State {}
+    state.entries.push(explorer_core.DirectoryEntry { name: "one.txt", path: "C:/one.txt", kind: 1, size: 1, modified_ns: 1, hidden: false })
+    state.entries.push(explorer_core.DirectoryEntry { name: "two.txt", path: "C:/two.txt", kind: 1, size: 2, modified_ns: 2, hidden: false })
+    state.entries.push(explorer_core.DirectoryEntry { name: ".hidden", path: "C:/.hidden", kind: 1, size: 3, modified_ns: 3, hidden: true })
+    provide { std.sys.Host } {
+        ui.dispatch_with(mut ui.Scene.open<Msg>(64, 1280.0, 820.0), mut state, .SelectAll, draw, on)
+    }
+    assert state.selection.paths == ["C:/one.txt", "C:/two.txt"]
+}
+
+test "hiding hidden files prunes hidden paths from the current selection" {
+    let state = State {}
+    state.entries.push(explorer_core.DirectoryEntry { name: "visible.txt", path: "C:/visible.txt", kind: 1, size: 1, modified_ns: 1, hidden: false })
+    state.entries.push(explorer_core.DirectoryEntry { name: ".hidden", path: "C:/.hidden", kind: 1, size: 2, modified_ns: 2, hidden: true })
+    state.show_hidden = true
+    state.selection.paths = ["C:/visible.txt", "C:/.hidden"]
+    state.selection.anchor_path = "C:/.hidden"
+    provide { std.sys.Host } {
+        ui.dispatch_with(mut ui.Scene.open<Msg>(64, 1280.0, 820.0), mut state, .ToggleHidden, draw, on)
+    }
+    assert !state.show_hidden
+    assert state.selection.paths == ["C:/visible.txt"]
+    assert state.selection.anchor_path == "C:/visible.txt"
+}
+
+test "Ctrl+Space toggles the focused selected item" {
+    let state = State {}
+    state.entries.push(explorer_core.DirectoryEntry { name: "one.txt", path: "C:/one.txt", kind: 1, size: 1, modified_ns: 1, hidden: false })
+    state.entries.push(explorer_core.DirectoryEntry { name: "two.txt", path: "C:/two.txt", kind: 1, size: 2, modified_ns: 2, hidden: false })
+    provide { std.sys.Host } {
+        let scene = ui.Scene.open<Msg>(64, 1280.0, 820.0)
+        ui.dispatch_with(mut scene, mut state, .SelectAll, draw, on)
+        ui.dispatch_with(mut scene, mut state, .ToggleSelected, draw, on)
+    }
+    assert state.selection.paths == ["C:/two.txt"]
+    assert state.selection.anchor_path == "C:/two.txt"
+}
+
+test "arrow navigation follows sorted visible entries and Shift extends selection" {
+    let state = State {}
+    state.entries.push(explorer_core.DirectoryEntry { name: "z.txt", path: "C:/z.txt", kind: 1, size: 1, modified_ns: 1, hidden: false })
+    state.entries.push(explorer_core.DirectoryEntry { name: "a.txt", path: "C:/a.txt", kind: 1, size: 2, modified_ns: 2, hidden: false })
+    state.entries.push(explorer_core.DirectoryEntry { name: ".hidden", path: "C:/.hidden", kind: 1, size: 3, modified_ns: 3, hidden: true })
+    provide { std.sys.Host } {
+        let scene = ui.Scene.open<Msg>(64, 1280.0, 820.0)
+        ui.dispatch_with(mut scene, mut state, .MoveSelection(1, .Replace), draw, on)
+        ui.dispatch_with(mut scene, mut state, .MoveSelection(1, .Range), draw, on)
+    }
+    assert state.selection.paths == ["C:/a.txt", "C:/z.txt"]
+    assert state.selection.anchor_path == "C:/a.txt"
+}
+
+test "pointer modifiers select, toggle, and extend a range" {
+    assert pointer_selection_gesture(ui.Mods {}) == SelectionGesture.Replace
+    assert pointer_selection_gesture(ui.Mods { ctrl: true }) == SelectionGesture.Toggle
+    assert pointer_selection_gesture(ui.Mods { shift: true }) == SelectionGesture.Range
+
+    let state = State {}
+    state.entries.push(explorer_core.DirectoryEntry { name: "a.txt", path: "C:/a.txt", kind: 1, size: 1, modified_ns: 1, hidden: false })
+    state.entries.push(explorer_core.DirectoryEntry { name: "b.txt", path: "C:/b.txt", kind: 1, size: 2, modified_ns: 2, hidden: false })
+    state.entries.push(explorer_core.DirectoryEntry { name: "c.txt", path: "C:/c.txt", kind: 1, size: 3, modified_ns: 3, hidden: false })
+    provide { std.sys.Host } {
+        let scene = ui.Scene.open<Msg>(64, 1280.0, 820.0)
+        ui.dispatch_with(mut scene, mut state, .PointerSelect("C:/a.txt", .Replace), draw, on)
+        ui.dispatch_with(mut scene, mut state, .PointerSelect("C:/c.txt", .Toggle), draw, on)
+        assert state.selection.paths == ["C:/a.txt", "C:/c.txt"]
+        ui.dispatch_with(mut scene, mut state, .PointerSelect("C:/b.txt", .Range), draw, on)
+    }
+    assert state.selection.paths == ["C:/b.txt", "C:/c.txt"]
+}
+
+test "pointer handler selects on left click and opens a context menu on right click" {
+    let plain = pointer_selection_reply("C:/one.txt", false, ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: 1.0, y: 1.0, rect: ui.Rect.zero(), mods: ui.Mods {}, time_ns: 1 })
+    let ctrl = pointer_selection_reply("C:/one.txt", false, ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: 1.0, y: 1.0, rect: ui.Rect.zero(), mods: ui.Mods { ctrl: true }, time_ns: 2 })
+    let shift = pointer_selection_reply("C:/one.txt", false, ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: 1.0, y: 1.0, rect: ui.Rect.zero(), mods: ui.Mods { shift: true }, time_ns: 3 })
+    let right = pointer_selection_reply("C:/one.txt", false, ui.InputEvent { kind: .Down { button: .Right, clicks: 1 }, x: 1.0, y: 1.0, rect: ui.Rect.zero(), mods: ui.Mods {}, time_ns: 4 })
+    assert plain is .Send
+    assert ctrl is .Send
+    assert shift is .Send
+    assert right is .Send
+}
+
+test "double click opens a folder or launches a file" {
+    let folder = pointer_selection_reply("C:/folder", true, ui.InputEvent { kind: .Down { button: .Left, clicks: 2 }, x: 1.0, y: 1.0, rect: ui.Rect.zero(), mods: ui.Mods {}, time_ns: 5 })
+    let file = pointer_selection_reply("C:/file.txt", false, ui.InputEvent { kind: .Down { button: .Left, clicks: 2 }, x: 1.0, y: 1.0, rect: ui.Rect.zero(), mods: ui.Mods {}, time_ns: 6 })
+    match folder { .Send(.Navigate(path)) => assert path == "C:/folder", _ => assert false }
+    match file { .Send(.OpenFile(path)) => assert path == "C:/file.txt", _ => assert false }
+}
+
+test "context menu opens for the selected item and Escape closes it" {
+    let state = State {}
+    state.selection.paths.push("C:/folder/item.txt")
+    state.selection.anchor_path = "C:/folder/item.txt"
+    let scene = ui.Scene.open<Msg>(64, 1280.0, 820.0)
+    provide { std.sys.Host } {
+        ui.dispatch_with(mut scene, mut state, .ContextMenuOpen("C:/folder/item.txt"), draw, on)
+        assert state.context_menu.open
+        ui.dispatch_with(mut scene, mut state, .ContextMenuClose, draw, on)
+    }
+    assert !state.context_menu.open
+}
+
+test "details pane resolves metadata for the selected directory entry" {
+    let state = State {}
+    state.entries.push(explorer_core.DirectoryEntry { name: "preview.png", path: "C:/Images/preview.png", kind: 1, size: 1536, modified_ns: 1_704_067_200_000_000_000, hidden: false })
+    state.selection.anchor_path = "C:/Images/preview.png"
+    provide { std.sys.Host } {
+        let details = selected_item_details(state)
+        assert details is .Some
+        let .Some(row) = details else { assert false; return }
+        assert row.name == "preview.png"
+        assert row.kind == "PNG image"
+        assert row.size == "1 KB"
+        assert !row.modified.is_empty()
+    }
+}
+
+test "known folder JSON keeps redirected paths and permits individually unavailable folders" {
+    let paths = decode_quick_access("[\"D:/Desktop\",\"D:/Docs\",\"E:/Downloads\",\"D:/Pictures\",\"D:/Music\",\"E:/Videos\"]")
+    assert paths is .Some
+    let .Some(values) = paths else { assert false; return }
+    assert values[0] == "D:/Desktop"
+    assert values[2] == "E:/Downloads"
+    assert values[4] == "D:/Music"
+    assert values[5] == "E:/Videos"
+    let partial = decode_quick_access("[\"D:/Desktop\",\"\",\"E:/Downloads\",\"D:/Pictures\",\"D:/Music\",\"E:/Videos\"]")
+    assert partial is .Some
+    let .Some(partial_values) = partial else { assert false; return }
+    assert partial_values[1].is_empty()
+    assert decode_quick_access("[\"only-one\"]") is .None
+}
+
+test "Explorer file operation commands open dialogs from the current selection" {
+    let state = State {}
+    state.current_path = "C:/workspace"
+    state.selection.paths.push("C:/workspace/one.txt")
+    state.selection.anchor_path = "C:/workspace/one.txt"
+    provide { std.sys.Host } {
+        let scene = ui.Scene.open<Msg>(64, 1280.0, 820.0)
+        ui.dispatch_with(mut scene, mut state, .CreateFolder, draw, on)
+        assert state.file_dialog.kind == .CreateFolder
+        assert state.file_dialog.parent_path == "C:/workspace"
+        ui.dispatch_with(mut scene, mut state, .FileOperationInputChanged("New folder"), draw, on)
+        assert state.file_dialog.input == "New folder"
+        ui.dispatch_with(mut scene, mut state, .CancelFileOperation, draw, on)
+        assert state.file_dialog.kind == .Closed
+
+        ui.dispatch_with(mut scene, mut state, .RenameSelected, draw, on)
+        assert state.file_dialog.kind == .Rename
+        assert state.file_dialog.input == "one.txt"
+        ui.dispatch_with(mut scene, mut state, .CopySelected, draw, on)
+        assert state.file_dialog.kind == .Copy
+        assert state.file_dialog.selection.len() == 1
+        ui.dispatch_with(mut scene, mut state, .MoveSelected, draw, on)
+        assert state.file_dialog.kind == .Move
+        assert state.file_dialog.selection.len() == 1
+    }
+}
+
+test "Enter submits an open file operation dialog and otherwise opens selection" {
+    let state = State {}
+    let closed = enter_key_message(state)
+    assert closed is .Some
+    let .Some(open_selected) = closed else { assert false; return }
+    assert open_selected is .OpenSelected
+    state.file_dialog.open_create_folder("C:/workspace")
+    let submit = enter_key_message(state)
+    assert submit is .Some
+    let .Some(submit_operation) = submit else { assert false; return }
+    assert submit_operation is .SubmitFileOperation
+    state.file_dialog.cancel_file_operation()
+    state.file_dialog.kind = .Properties
+    assert enter_key_message(state) is .None
+    state.file_dialog.cancel_file_operation()
+    let closed_again = enter_key_message(state)
+    assert closed_again is .Some
+    let .Some(open_again) = closed_again else { assert false; return }
+    assert open_again is .OpenSelected
+}
+
+test "Escape cancels an open file operation dialog and is unbound otherwise" {
+    let state = State {}
+    assert escape_key_message(state) is .None
+    state.file_dialog.open_create_folder("C:/workspace")
+    let cancel = escape_key_message(state)
+    assert cancel is .Some
+    let .Some(message) = cancel else { assert false; return }
+    assert message is .CancelFileOperation
+    provide { std.sys.Host } {
+        ui.dispatch_with(mut ui.Scene.open<Msg>(64, 1280.0, 820.0), mut state, message, draw, on)
+    }
+    assert state.file_dialog.kind == .Closed
+    assert escape_key_message(state) is .None
+}
+
+test "navigation closes an open file operation dialog" {
+    let state = State {}
+    let selection = FileSelection.new()
+    selection.add("C:/workspace/one.txt")
+    state.file_dialog.open_rename(selection)
+    assert state.file_dialog.kind == .Rename
+    cancel_file_dialog_for_context_change(mut state)
+    assert state.file_dialog.kind == .Closed
+}
+
+test "Quick Access warning survives unrelated shell status changes" {
+    let state = State {}
+    state.quick_access_warning = "One or more Known Folders are unavailable."
+    provide { std.sys.Host } {
+        ui.dispatch_with(mut ui.Scene.open<Msg>(64, 1280.0, 820.0), mut state, .QueryChanged("needle"), draw, on)
+    }
+    assert state.quick_access_warning == "One or more Known Folders are unavailable."
+    assert state.query == "needle"
 }

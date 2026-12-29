@@ -103,7 +103,7 @@ The current Blood prototype implements:
 - Deterministic ranking: exact filename, filename prefix, filename substring, then path-only match.
 - Directory browsing and metadata display in the native desktop UI. Directory navigation stays inside the shell API; opening a file is an explicit user action delegated to Windows Explorer.
 - Manual indexing of selected roots. Re-indexing upserts existing paths instead of duplicating them.
-- A Windows 10-inspired native desktop shell with ribbon-style File/Home/View tabs, Back/Forward/Up/Home controls, an address field, indexed search, Quick access/This PC navigation sections, Details/List/Tiles/Icons view selectors, hidden-file visibility, and a status bar.
+- A dark Windows 11-inspired desktop shell with folder tabs, compact Back/Forward/Up/Refresh navigation, breadcrumb/address and search fields, a contextual command bar, Quick Access/This PC navigation, Details/List/Tiles/Icons views, hidden-file visibility, an optional metadata Details pane, and a thin item/selection status bar.
 - A separate desktop explorer model for navigation history and view modes, with tests for back/forward and branch navigation.
 
 The following target behaviors are not implemented yet and must not be represented as completed:
@@ -115,5 +115,16 @@ The following target behaviors are not implemented yet and must not be represent
 - Search currently covers filenames and paths only. FTS5 content indexing, extraction, embeddings, vector search, RAG, and reranking are not implemented.
 - BYOK provider profiles, secret storage, agent runtime, MCP, audit logs, and write-operation approvals are not implemented.
 - Search filters and offset-based pagination are not implemented; the current endpoint has a bounded result limit.
-- The folder path is entered manually. A native folder picker is deferred while the optional Blood Windows desktop-dialog package has an upstream x64 C compilation issue.
-- The current view selectors are presentation-state scaffolding; Details/List/Tiles/Icons do not yet render distinct layouts. Quick access entries are placeholders, not persisted known-folder shortcuts. Multi-tab management, selection-aware commands, sorting, context menus, previews, drag/drop, and standard file mutations are not implemented yet.
+- The address can be edited directly or navigated through clickable breadcrumb segments. A native folder picker is deferred while the optional Blood Windows desktop-dialog package has an upstream x64 C compilation issue.
+- Details, List, Tiles, and Large Icons render distinct folder layouts. Details uses single-line rows and aligned sortable metadata columns with local modified dates and compact sizes. Quick Access resolves Desktop, Documents, Downloads, Pictures, Music, and Videos through Windows Known Folder identifiers, including redirected locations. Tabs retain independent folder paths and Back/Forward history. Multi-selection supports plain click, Ctrl-click, Shift-click, Ctrl+Space, Ctrl+A, and Up/Down keyboard navigation. Right-click and Shift+F10 open an in-app context menu for Open, Rename, New folder, Copy to, Move to, and Properties. Create folder, rename, copy, move, and read-only properties are available through Explorer dialogs. The optional Details pane displays selected-item metadata but not a native thumbnail. Permanent deletion, drag/drop, and native clipboard integration are not implemented.
+
+### Desktop selection behavior
+
+- The active folder or search result list has a selection containing zero or more stable paths and an anchor path for range selection.
+- A plain item click replaces the selection with that item. Ctrl-click toggles the clicked item while preserving other selected paths; Shift-click replaces the selection with the inclusive range from the anchor. Ctrl+Space toggles the anchor item while preserving other selected paths. Up/Down moves the selection in the sorted visible list; Shift+Up/Down extends the inclusive range from the anchor.
+- Ctrl+A selects every currently visible item after hidden-file filtering. The anchor item is used by Open when a command needs one path.
+- Changing folders, tabs, or the result set clears selection so paths from an old listing cannot remain actionable.
+- Editing the address field changes only the pending address. Go visits that path and adds the previous folder to the active tab's history.
+- Each tab owns independent Back/Forward history. Switching tabs saves the outgoing history and restores the incoming history.
+- Quick Access shortcuts navigate to the current user's Desktop, Documents, Downloads, and Pictures Known Folders, including shell redirection. If Windows cannot resolve a folder, that shortcut remains unavailable instead of navigating to a guessed path.
+- Create folder, rename, copy, and move open validation dialogs backed by the desktop file-operation APIs. Failed operations keep the dialog open with an error; successful operations close it and refresh the current listing or search results. Properties is read-only. Permanent deletion is not exposed.

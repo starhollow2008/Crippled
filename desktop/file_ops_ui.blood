@@ -1,0 +1,117 @@
+namespace explorer_desktop
+
+/// Dialog modes exposed to the desktop view. Permanent deletion is deliberately
+/// absent until the view has a real confirmation flow.
+@derive(Copy, Eq)
+pub enum FileOperationDialogKind {
+    Closed,
+    CreateFolder,
+    Rename,
+    Copy,
+    Move,
+    Properties,
+}
+
+/// State shared by the Explorer view and its file-operation command handlers.
+pub struct FileOperationDialog {
+    pub kind: FileOperationDialogKind = .Closed,
+    pub parent_path: str = "",
+    pub selected_path: str = "",
+    pub selection: FileSelection = FileSelection {},
+    pub input: str = "",
+    pub message: str = "",
+    pub properties: Option<FileProperties> = .None,
+}
+
+pub fn FileOperationDialog.new() -> FileOperationDialog { FileOperationDialog {} }
+
+priv fn reset_dialog(mut dialog: FileOperationDialog) {
+    dialog.kind = .Closed
+    dialog.parent_path = ""
+    dialog.selected_path = ""
+    dialog.selection.clear()
+    dialog.input = ""
+    dialog.message = ""
+    dialog.properties = .None
+}
+
+pub fn FileOperationDialog.cancel_file_operation(mut dialog: FileOperationDialog) {
+    reset_dialog(mut dialog)
+}
+
+pub fn FileOperationDialog.open_create_folder(mut dialog: FileOperationDialog, parent: str) {
+    reset_dialog(mut dialog)
+    dialog.kind = .CreateFolder
+    dialog.parent_path = parent.clone()
+}
+
+pub fn FileOperationDialog.open_rename(mut dialog: FileOperationDialog, move selection: FileSelection) -> bool {
+    if selection.len() != 1 { return false }
+    let paths = selection.paths()
+    let .Some(path) = paths.get_cloned(0) else { return false }
+    reset_dialog(mut dialog)
+    dialog.kind = .Rename
+    dialog.selected_path = path.clone()
+    dialog.input = tab_label(path)
+    true
+}
+
+pub fn FileOperationDialog.open_copy(mut dialog: FileOperationDialog, move selection: FileSelection) -> bool {
+    if selection.is_empty() { return false }
+    reset_dialog(mut dialog)
+    dialog.kind = .Copy
+    dialog.selection = move selection
+    true
+}
+
+pub fn FileOperationDialog.open_move(mut dialog: FileOperationDialog, move selection: FileSelection) -> bool {
+    if selection.is_empty() { return false }
+    reset_dialog(mut dialog)
+    dialog.kind = .Move
+    dialog.selection = move selection
+    true
+}
+
+pub fn FileOperationDialog.open_properties(mut dialog: FileOperationDialog, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(properties) = file_properties(path) else { return false }
+    reset_dialog(mut dialog)
+    dialog.kind = .Properties
+    dialog.selected_path = path.clone()
+    dialog.properties = .Some(properties)
+    true
+}
+
+pub fn FileOperationDialog.set_file_operation_input(mut dialog: FileOperationDialog, value: str) {
+    dialog.input = value.clone()
+    dialog.message = ""
+}
+
+/// Runs the operation represented by the open dialog. Failed validation keeps
+/// the dialog open so the user can correct the input; success closes it.
+pub fn FileOperationDialog.submit_file_operation(mut dialog: FileOperationDialog) -> FileOpResult needs { std.sys.Fs } {
+    let result = match dialog.kind {
+        .CreateFolder => create_folder(dialog.parent_path, dialog.input),
+        .Rename => rename_entry(dialog.selected_path, dialog.input),
+        .Copy => copy_selection(dialog.selection, dialog.input),
+        .Move => move_selection(dialog.selection, dialog.input),
+        .Closed => FileOpResult { success: false, affected: 0, message: "No file operation is open." },
+        .Properties => FileOpResult { success: false, affected: 0, message: "Properties are read-only." },
+    }
+    if result.success {
+        reset_dialog(mut dialog)
+    } else {
+        dialog.message = result.message.clone()
+    }
+    result
+}
+
+pub fn file_operation_heading(kind: FileOperationDialogKind) -> str {
+    match kind {
+        .Closed => "",
+        .CreateFolder => "Create folder",
+        .Rename => "Rename",
+        .Copy => "Copy to folder",
+        .Move => "Move to folder",
+        .Properties => "Properties",
+    }
+}
