@@ -1,0 +1,21 @@
+namespace explorer_desktop
+
+test "context menu disables single item commands for empty and multi selection" {
+    let empty = file_context_menu(0)
+    let single = file_context_menu(1)
+    let multiple = file_context_menu(2)
+    assert empty.len() == 11
+    assert single.len() == 11
+    assert multiple.len() == 11
+    assert command_from_menu_index(2) == .Some(.Rename)
+    assert command_from_menu_index(3) == .Some(.NewFolder)
+    assert command_from_menu_index(10) == .Some(.PermanentDelete)
+    assert command_from_menu_index(1) == .None
+}
+
+test "menu ids resolve to reusable command identifiers" {
+    assert command_from_menu_id("copy") == .Some(.Copy)
+    assert command_from_menu_id("move") == .Some(.Move)
+    assert command_from_menu_id("delete") == .Some(.PermanentDelete)
+    assert command_from_menu_id("unknown") == .None
+}

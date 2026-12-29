@@ -1,0 +1,108 @@
+namespace explorer_desktop
+
+test "leaf names reject empty dot and path components" {
+    assert !valid_leaf_name("")
+    assert !valid_leaf_name(".")
+    assert !valid_leaf_name("..")
+    assert !valid_leaf_name("folder\\child")
+    assert !valid_leaf_name("folder/child")
+    assert !valid_leaf_name("bad:name")
+    assert !valid_leaf_name("CON")
+    assert !valid_leaf_name("CON .txt")
+    assert !valid_leaf_name("nul.txt")
+    assert !valid_leaf_name("LPT1.log")
+    assert valid_leaf_name("notes.txt")
+    assert valid_leaf_name("résumé 2026.txt")
+}
+
+test "absolute path validation rejects relative and root paths" {
+    assert !valid_operation_path("")
+    assert !valid_operation_path("notes.txt")
+    assert !valid_operation_path("C:\\")
+    assert !valid_operation_path("C:/")
+    assert valid_operation_path("C:\\Users\\Star\\notes.txt")
+    assert valid_operation_path("D:/Projects/Crippled")
+}
+
+test "destination validation rejects self and descendants" {
+    assert valid_destination("C:\\Work\\file.txt", "C:\\Work")
+    assert !valid_destination("C:\\Work", "C:\\Work\\child")
+    assert !valid_destination("C:\\Work\\file.txt", "C:\\Work\\file.txt")
+    assert valid_destination("C:\\Work\\file.txt", "D:\\Archive")
+}
+
+test "path ancestry is separator aware and case insensitive" {
+    assert path_is_child("C:\\Work", "c:\\work\\nested\\item.txt")
+    assert !path_is_child("C:\\Work", "C:\\Worker\\item.txt")
+    assert !path_is_child("C:\\Work", "D:\\Work\\item.txt")
+}
+
+test "selection model deduplicates paths and exposes empty state" {
+    let selection = FileSelection.new()
+    assert selection.is_empty()
+    selection.add("C:\\Work\\a.txt")
+    selection.add("C:\\Work\\a.txt")
+    selection.add("c:/work/A.txt")
+    selection.add("C:\\Work\\b.txt")
+    assert selection.len() == 2
+    assert !selection.is_empty()
+    assert selection_path_text(selection) == .Some("C:\\Work\\a.txt\r\nC:\\Work\\b.txt")
+}
+
+test "directory copy refuses symlinks without traversing their targets" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/source")?
+        std.sys.Fs.create_dir("/outside")?
+        std.sys.Fs.write("/outside/secret.txt", std.bytes.of_str("secret"))?
+        std.sys.Fs.symlink("/outside", "/source/link")?
+        assert !copy_tree("/source", "/copy", 0)
+        assert !std.sys.Fs.exists("/copy/link")?
+        assert !copy_tree("/missing", "/copy", 129)
+    }
+}
+
+test "filesystem mutations create rename copy move and require confirmed permanent delete" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work")?
+        std.sys.Fs.make_dir_all("C:/backup")?
+        std.sys.Fs.make_dir_all("C:/moved")?
+        std.sys.Fs.write("C:/work/old.txt", std.bytes.of_str("hello"))?
+
+        let made = create_folder("C:/work", "New folder")
+        assert made.success
+        assert std.sys.Fs.exists("C:/work/New folder")?
+
+        let renamed = rename_entry("C:/work/old.txt", "renamed.txt")
+        assert renamed.success
+        assert !std.sys.Fs.exists("C:/work/old.txt")?
+        assert std.sys.Fs.exists("C:/work/renamed.txt")?
+        std.sys.Fs.write("C:/work/second.txt", std.bytes.of_str("second"))?
+
+        let selection = FileSelection.new()
+        selection.add("C:/work/renamed.txt")
+        selection.add("C:/work/second.txt")
+        let copied = copy_selection(selection, "C:/backup")
+        assert copied.success
+        assert copied.affected == 2
+        assert std.sys.Fs.read_text("C:/backup/renamed.txt")? == "hello"
+        assert std.sys.Fs.read_text("C:/backup/second.txt")? == "second"
+
+        let moved = move_selection(selection, "C:/moved")
+        assert moved.success
+        assert moved.affected == 2
+        assert !std.sys.Fs.exists("C:/work/renamed.txt")?
+        assert std.sys.Fs.exists("C:/moved/renamed.txt")?
+
+        let moved_selection = FileSelection.new()
+        moved_selection.add("C:/moved/renamed.txt")
+        moved_selection.add("C:/moved/second.txt")
+        let denied = permanently_delete_selection(moved_selection, false)
+        assert !denied.success
+        assert std.sys.Fs.exists("C:/moved/renamed.txt")?
+        let deleted = permanently_delete_selection(moved_selection, true)
+        assert deleted.success
+        assert deleted.affected == 2
+        assert !std.sys.Fs.exists("C:/moved/renamed.txt")?
+        assert !std.sys.Fs.exists("C:/moved/second.txt")?
+    }
+}

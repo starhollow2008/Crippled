@@ -1,0 +1,300 @@
+namespace explorer_desktop
+
+/// A deduplicated ordered set of paths selected in the current directory view.
+pub struct FileSelection {
+    paths: Vec<str> = [],
+}
+
+pub fn FileSelection.new() -> FileSelection { FileSelection {} }
+
+pub fn FileSelection.add(mut s: FileSelection, path: str) {
+    if path.is_empty() { return }
+    let key = std.text.lower(normalized(path))
+    for existing in s.paths {
+        if std.text.lower(normalized(existing)) == key { return }
+    }
+    s.paths.push(path.clone())
+}
+
+pub fn FileSelection.clear(mut s: FileSelection) { s.paths.clear() }
+pub fn FileSelection.len(s: FileSelection) -> u64 { s.paths.len() }
+pub fn FileSelection.is_empty(s: FileSelection) -> bool { s.paths.is_empty() }
+pub fn FileSelection.paths(s: FileSelection) -> Vec<str> { s.paths.clone() }
+
+/// A newline-separated path payload suitable for a platform clipboard adapter.
+pub fn selection_path_text(s: FileSelection) -> Option<str> {
+    if s.paths.is_empty() { return .None }
+    .Some(std.text.join(s.paths, "\r\n"))
+}
+
+pub struct FileOpResult {
+    pub success: bool,
+    pub affected: u64,
+    pub message: str,
+}
+
+pub struct FileProperties {
+    pub path: str,
+    pub kind: str,
+    pub size: u64,
+    pub modified_ns: i64,
+}
+
+priv fn failed(message: str) -> FileOpResult {
+    FileOpResult { success: false, affected: 0, message: message.clone() }
+}
+
+priv fn succeeded(affected: u64, message: str) -> FileOpResult {
+    FileOpResult { success: true, affected, message: message.clone() }
+}
+
+/// A leaf name must be a single safe filesystem component on Windows.
+pub fn valid_leaf_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for c in name.chars() {
+        if c < 32u32 || c == 127u32 || c == 47u32 || c == 92u32 || c == 58u32 || c == 42u32 || c == 63u32 || c == 34u32 || c == 60u32 || c == 62u32 || c == 124u32 {
+            return false
+        }
+    }
+    if name.ends_with(".") || name.ends_with(" ") { return false }
+    let stem = std.text.lower(name.split(".")[0].trim())
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return false }
+    for i in 1..10 {
+        if stem == "com${i}" || stem == "lpt${i}" { return false }
+    }
+    true
+}
+
+priv fn normalized(path: str) -> str {
+    std.path.normalize(path.replace("/", "\\"))
+}
+
+/// Accepts absolute drive and UNC paths, excluding volume/share roots.
+pub fn valid_operation_path(path: str) -> bool {
+    let p = path.trim()
+    if p.is_empty() || p.contains("\0") { return false }
+    let n = normalized(p)
+    let drive_absolute = n.len() >= 3 && n.byte(1) == 58u8 && n.byte(2) == 92u8
+    let unc_absolute = n.starts_with("\\\\")
+    if !drive_absolute && !unc_absolute { return false }
+    if drive_absolute && n.len() == 3 { return false }
+    if unc_absolute {
+        let parts = n.split("\\").filter(|part| !part.is_empty())
+        if parts.len() <= 2 { return false }
+    }
+    true
+}
+
+/// A destination may be the source's parent, but never the source or its child.
+pub fn valid_destination(source: str, destination: str) -> bool {
+    if !valid_operation_path(source) || !valid_operation_path(destination) { return false }
+    let src = std.text.lower(normalized(source))
+    let dst = std.text.lower(normalized(destination))
+    if src == dst { return false }
+    let prefix = src.clone()
+    if !prefix.ends_with("\\") { prefix.push("\\") }
+    !dst.starts_with(prefix)
+}
+
+priv fn destination_path(directory: str, leaf: str) -> str {
+    std.path.join(directory, leaf)
+}
+
+priv fn path_is_child(parent: str, candidate: str) -> bool {
+    let p = std.text.lower(normalized(parent))
+    let c = std.text.lower(normalized(candidate))
+    let prefix = if p.ends_with("\\") { p } else { "${p}\\" }
+    c.starts_with(prefix)
+}
+
+priv fn path_exists(path: str) -> Option<bool> needs { std.sys.Fs } {
+    let result = try { std.sys.Fs.exists(path)? } catch { _ => return .None }
+    .Some(result)
+}
+
+pub fn rename_entry(path: str, new_name: str) -> FileOpResult needs { std.sys.Fs } {
+    if !valid_operation_path(path) { return failed("Choose a valid non-root path.") }
+    if !valid_leaf_name(new_name) { return failed("Enter a valid file or folder name.") }
+    let parent = std.path.parent(path) catch { _ => return failed("The selected path has no parent folder.") }
+    let target = destination_path(parent, new_name)
+    match path_exists(target) {
+        .Some(true) => return failed("An item with that name already exists."),
+        .Some(false) => (),
+        .None => return failed("Could not check the destination path."),
+    }
+    std.sys.Fs.rename(path, target) catch { _ => return failed("Rename failed. Check the path and permissions.") }
+    succeeded(1, "Renamed successfully.")
+}
+
+pub fn create_folder(parent: str, name: str) -> FileOpResult needs { std.sys.Fs } {
+    if !valid_operation_path(parent) { return failed("Choose a valid folder path.") }
+    if !valid_leaf_name(name) { return failed("Enter a valid folder name.") }
+    let target = destination_path(parent, name)
+    match path_exists(target) {
+        .Some(true) => return failed("A file or folder with that name already exists."),
+        .Some(false) => (),
+        .None => return failed("Could not check the destination path."),
+    }
+    std.sys.Fs.create_dir(target) catch { _ => return failed("Could not create the folder. Check permissions.") }
+    succeeded(1, "Folder created.")
+}
+
+priv fn copy_tree(source: str, target: str, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth > 128 { return false }
+    let stat = std.sys.Fs.lstat(source) catch { _ => return false }
+    match stat.kind {
+        .File => {
+            let _ = std.sys.Fs.copy_file_with(source, target, std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Preserve }) catch { _ => return false }
+            true
+        },
+        .Dir => {
+            std.sys.Fs.create_dir(target) catch { _ => return false }
+            let entries = std.sys.Fs.list(source) catch { _ => return false }
+            for entry in entries {
+                let from = destination_path(source, entry.name)
+                let to = destination_path(target, entry.name)
+                if entry.kind == .Symlink || entry.kind == .Other { return false }
+                if !copy_tree(from, to, depth + 1) { return false }
+            }
+            true
+        },
+        .Symlink | .Other => false,
+    }
+}
+
+/// Copies one selected file or directory into an existing destination directory.
+pub fn copy_entry(source: str, destination: str) -> FileOpResult needs { std.sys.Fs } {
+    if !valid_operation_path(source) || !valid_operation_path(destination) || !valid_destination(source, destination) {
+        return failed("Choose a valid destination outside the selected folder.")
+    }
+    match path_exists(source) {
+        .Some(true) => (),
+        .Some(false) => return failed("The selected item no longer exists."),
+        .None => return failed("Could not inspect the selected item."),
+    }
+    let destination_stat = std.sys.Fs.lstat(destination) catch { _ => return failed("The destination folder is unavailable.") }
+    if destination_stat.kind != .Dir { return failed("Choose an existing destination folder.") }
+    let target = destination_path(destination, tab_label(source))
+    match path_exists(target) {
+        .Some(true) => return failed("The destination already contains an item with that name."),
+        .Some(false) => (),
+        .None => return failed("Could not check the destination path."),
+    }
+    if copy_tree(source, target, 0) { succeeded(1, "Copied successfully.") }
+    else {
+        let _ = std.sys.Fs.remove_tree(target) catch { _ => () }
+        failed("Copy failed. Links and unsupported filesystem entries are skipped.")
+    }
+}
+
+priv fn selection_destinations_valid(selection: FileSelection, destination: str) -> bool needs { std.sys.Fs } {
+    if selection.is_empty() || !valid_operation_path(destination) { return false }
+    let destination_stat = std.sys.Fs.lstat(destination) catch { _ => return false }
+    if destination_stat.kind != .Dir { return false }
+    let paths = selection.paths()
+    let names: Vec<str> = []
+    for i in 0..paths.len() {
+        let source = paths[i]
+        if !valid_operation_path(source) || !valid_destination(source, destination) { return false }
+        match path_exists(source) { .Some(true) => (), _ => return false }
+        for j in 0..paths.len() {
+            if i != j && (path_is_child(source, paths[j]) || path_is_child(paths[j], source)) { return false }
+        }
+        let name = tab_label(source)
+        if names.contains(std.text.lower(name)) { return false }
+        names.push(std.text.lower(name))
+        let target = destination_path(destination, name)
+        match path_exists(target) { .Some(false) => (), _ => return false }
+    }
+    true
+}
+
+/// Copies every selected item after validating all destination names up front.
+pub fn copy_selection(selection: FileSelection, destination: str) -> FileOpResult needs { std.sys.Fs } {
+    if !selection_destinations_valid(selection, destination) { return failed("The selection or destination is invalid, missing, or has a name collision.") }
+    let paths = selection.paths()
+    let affected: u64 = 0
+    for source in paths {
+        let result = copy_entry(source, destination)
+        if !result.success { return FileOpResult { success: false, affected, message: "Copy stopped after ${affected} item(s): ${result.message}" } }
+        affected += 1
+    }
+    succeeded(affected, "Copied ${affected} item(s).")
+}
+
+/// Moves one item. The filesystem rename is atomic on the same volume; cross-volume moves fail safely.
+pub fn move_entry(source: str, destination: str) -> FileOpResult needs { std.sys.Fs } {
+    if !valid_operation_path(source) || !valid_operation_path(destination) || !valid_destination(source, destination) {
+        return failed("Choose a valid destination outside the selected folder.")
+    }
+    let destination_stat = std.sys.Fs.lstat(destination) catch { _ => return failed("The destination folder is unavailable.") }
+    if destination_stat.kind != .Dir { return failed("Choose an existing destination folder.") }
+    let target = destination_path(destination, tab_label(source))
+    match path_exists(target) {
+        .Some(true) => return failed("The destination already contains an item with that name."),
+        .Some(false) => (),
+        .None => return failed("Could not check the destination path."),
+    }
+    std.sys.Fs.rename(source, target) catch { _ => return failed("Move failed. The destination may be on another volume or access may be denied.") }
+    succeeded(1, "Moved successfully.")
+}
+
+/// Moves every selected item after validating all destination names up front.
+pub fn move_selection(selection: FileSelection, destination: str) -> FileOpResult needs { std.sys.Fs } {
+    if !selection_destinations_valid(selection, destination) { return failed("The selection or destination is invalid, missing, or has a name collision.") }
+    let paths = selection.paths()
+    let affected: u64 = 0
+    for source in paths {
+        let result = move_entry(source, destination)
+        if !result.success { return FileOpResult { success: false, affected, message: "Move stopped after ${affected} item(s): ${result.message}" } }
+        affected += 1
+    }
+    succeeded(affected, "Moved ${affected} item(s).")
+}
+
+/// Permanently deletes the entire selection only after explicit confirmation.
+pub fn permanently_delete_selection(selection: FileSelection, confirmed: bool) -> FileOpResult needs { std.sys.Fs } {
+    if !confirmed { return failed("Permanent deletion was not confirmed.") }
+    if selection.is_empty() { return failed("Select at least one item.") }
+    let paths = selection.paths()
+    for path in paths {
+        if !valid_operation_path(path) {
+            return failed("The selection contains a missing or invalid path.")
+        }
+        match path_exists(path) {
+            .Some(true) => (),
+            .Some(false) => return failed("The selection contains a missing or invalid path."),
+            .None => return failed("Could not inspect the selected items."),
+        }
+    }
+    let all_paths = selection.paths()
+    for i in 0..all_paths.len() {
+        for j in 0..all_paths.len() {
+            if i != j && (path_is_child(all_paths[i], all_paths[j]) || path_is_child(all_paths[j], all_paths[i])) {
+                return failed("The selection contains both a folder and one of its children.")
+            }
+        }
+    }
+    let affected: u64 = 0
+    for path in selection.paths() {
+        let result = permanently_delete(path, true)
+        if !result.success { return FileOpResult { success: false, affected, message: "Delete stopped after ${affected} item(s): ${result.message}" } }
+        affected += 1
+    }
+    succeeded(affected, "Permanently deleted ${affected} item(s).")
+}
+
+/// Permanently removes a selected path. The caller must obtain explicit confirmation first.
+pub fn permanently_delete(path: str, confirmed: bool) -> FileOpResult needs { std.sys.Fs } {
+    if !confirmed { return failed("Permanent deletion was not confirmed.") }
+    if !valid_operation_path(path) { return failed("Choose a valid non-root path.") }
+    std.sys.Fs.remove_tree(path) catch { _ => return failed("Permanent deletion failed. Check permissions.") }
+    succeeded(1, "Permanently deleted.")
+}
+
+pub fn file_properties(path: str) -> Option<FileProperties> needs { std.sys.Fs } {
+    if !valid_operation_path(path) { return .None }
+    let stat = std.sys.Fs.lstat(path) catch { _ => return .None }
+    let kind = match stat.kind { .File => "File", .Dir => "Folder", .Symlink => "Symbolic link", .Other => "Other" }
+    .Some(FileProperties { path: path.clone(), kind, size: stat.len, modified_ns: stat.modified.ns })
+}

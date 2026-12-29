@@ -1,0 +1,60 @@
+namespace explorer_desktop
+
+/// Shared command identifiers used by ribbon, keyboard and context-menu entry points.
+@derive(Copy, Eq)
+pub enum ExplorerCommand {
+    Rename,
+    NewFolder,
+    Copy,
+    Move,
+    PermanentDelete,
+    Properties,
+    CopyPath,
+}
+
+/// Returns the context-menu model for the current selection size.
+pub fn file_context_menu(selection_count: u64) -> Vec<ui.kit.MenuEntry> {
+    let one = selection_count == 1
+    let many = selection_count > 0
+    let entries: Vec<ui.kit.MenuEntry> = []
+    entries.push(.Action { id: "open", label: "Open", shortcut: "Enter", disabled: !one, destructive: false })
+    entries.push(.Separator)
+    entries.push(.Action { id: "rename", label: "Rename", shortcut: "F2", disabled: !one, destructive: false })
+    entries.push(.Action { id: "new-folder", label: "New folder", shortcut: "Ctrl+Shift+N", disabled: false, destructive: false })
+    entries.push(.Separator)
+    entries.push(.Action { id: "copy", label: "Copy", shortcut: "Ctrl+C", disabled: !many, destructive: false })
+    entries.push(.Action { id: "move", label: "Move to…", shortcut: "", disabled: !many, destructive: false })
+    entries.push(.Action { id: "copy-path", label: "Copy path", shortcut: "", disabled: !one, destructive: false })
+    entries.push(.Separator)
+    entries.push(.Action { id: "properties", label: "Properties", shortcut: "Alt+Enter", disabled: !one, destructive: false })
+    entries.push(.Action { id: "delete", label: "Delete permanently…", shortcut: "", disabled: !many, destructive: true })
+    entries
+}
+
+/// Maps menu action identifiers to the shared command enum.
+pub fn command_from_menu_id(id: str) -> Option<ExplorerCommand> {
+    match id {
+        "rename" => .Some(.Rename),
+        "new-folder" => .Some(.NewFolder),
+        "copy" => .Some(.Copy),
+        "move" => .Some(.Move),
+        "delete" => .Some(.PermanentDelete),
+        "properties" => .Some(.Properties),
+        "copy-path" => .Some(.CopyPath),
+        _ => .None,
+    }
+}
+
+/// Menu item index to command mapping. Separators and Open are intentionally not commands here.
+pub fn command_from_menu_index(index: u64) -> Option<ExplorerCommand> {
+    match index {
+        2 => .Some(.Rename),
+        3 => .Some(.NewFolder),
+        5 => .Some(.Copy),
+        6 => .Some(.Move),
+        7 => .Some(.CopyPath),
+        9 => .Some(.Properties),
+        10 => .Some(.PermanentDelete),
+        _ => .None,
+    }
+}
