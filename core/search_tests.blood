@@ -1,0 +1,77 @@
+namespace explorer_core
+
+test "query normalization trims and folds case" {
+    assert normalize_query("  FlUiD Keyboard  ") == "fluid keyboard"
+}
+
+test "empty query never matches every file" {
+    assert filename_match_score("notes.txt", "C:/Notes/notes.txt", "   ") == 0
+}
+
+test "exact filename ranks above filename prefix" {
+    let exact = filename_match_score("fluid.exe", "C:/Apps/fluid.exe", "fluid.exe")
+    let prefix = filename_match_score("fluid-tools.exe", "C:/Apps/fluid-tools.exe", "fluid.exe")
+    assert exact > prefix
+}
+
+test "filename prefix ranks above filename substring" {
+    let prefix = filename_match_score("fluid-tools.exe", "C:/Apps/fluid-tools.exe", "fluid")
+    let contains = filename_match_score("my-fluid-tools.exe", "C:/Apps/my-fluid-tools.exe", "fluid")
+    assert prefix > contains
+}
+
+test "filename match ranks above directory-only match" {
+    let filename = filename_match_score("keyboard-notes.txt", "C:/Projects/keyboard-notes.txt", "keyboard")
+    let directory = filename_match_score("notes.txt", "C:/Projects/keyboard/notes.txt", "keyboard")
+    assert filename > directory
+}
+
+test "unrelated paths do not match" {
+    assert filename_match_score("notes.txt", "C:/Projects/notes.txt", "fluid") == 0
+}
+
+test "trigram extraction returns unique consecutive character grams" {
+    let grams = ngrams("banana", 3)
+    assert grams.len() == 3
+    assert grams[0] == "ban"
+    assert grams[1] == "ana"
+    assert grams[2] == "nan"
+}
+
+test "short queries use their full character width" {
+    let grams = ngrams("fluid", 2)
+    assert grams.len() == 4
+    assert grams[0] == "fl"
+    assert grams[3] == "id"
+}
+
+test "ngram extraction handles Unicode characters" {
+    let grams = ngrams("猫犬猫", 1)
+    assert grams.len() == 2
+    assert grams[0] == "猫"
+    assert grams[1] == "犬"
+}
+
+test "search response has a stable JSON contract" {
+    let response = SearchResponse {
+        query: "fluid",
+        results: [SearchHit {
+            id: 7,
+            path: "C:/Apps/fluid.exe",
+            name: "fluid.exe",
+            extension: "exe",
+            kind: 1,
+            size: 128,
+            modified_ns: 42,
+            score: 400,
+        }],
+        indexed_files: 12,
+        error: .None,
+    }
+    let encoded = std.json.encode(response)
+    let decoded = std.json.decode<SearchResponse>(encoded)?
+    assert decoded.query == "fluid"
+    assert decoded.results.len() == 1
+    assert decoded.results[0].path == "C:/Apps/fluid.exe"
+    assert decoded.indexed_files == 12
+}

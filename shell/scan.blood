@@ -1,0 +1,47 @@
+namespace explorer_shell
+
+/// Walk one explicitly selected root and upsert filesystem metadata. Hidden
+/// entries are included, while `.git` internals are excluded by the walker.
+pub fn scan_root(
+    mut db: bsqlite.Database,
+    root: str,
+) -> explorer_core.IndexSummary needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_schema(mut db)?
+    let options = walk.Options.from_strs([root.clone()])
+    options.hidden = true
+    options.no_ignore = true
+    options.enter_git = false
+    options.one_file_system = false
+    let walker = walk.Walk.new(move options)
+    let indexed: u64 = 0
+    let errors: u64 = 0
+    while walk.Walk.next(mut walker) is .Some(entry) {
+        let path = entry.path.to_str() catch { _ => "" }
+        let name = entry.name.to_str() catch { _ => "" }
+        if path.is_empty() || name.is_empty() {
+            errors += 1
+            continue
+        }
+        let stat = std.sys.Fs.lstat(path) catch {
+            _ => {
+                errors += 1
+                continue
+            }
+        }
+        let extension = std.path.extension(name) catch { _ => "" }
+        let kind: u8 = match entry.kind {
+            .File => 1u8,
+            .Dir => 2u8,
+            .Symlink => 3u8,
+            .Other => 4u8,
+        }
+        let _ = index_record(mut db, root, path, name, extension, kind, stat.len, stat.modified.ns)?
+        indexed += 1
+    }
+    errors += walk.Walk.all_errors(walker).len()
+    explorer_core.IndexSummary {
+        root: root.clone(),
+        indexed: indexed,
+        errors: errors,
+    }
+}

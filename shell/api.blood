@@ -1,0 +1,111 @@
+namespace explorer_shell
+
+@derive(http.Api)
+@http.Api(description: "Crippled local Explorer Shell API")
+pub service Explorer {
+    @http.get(path: "/api/v1/health", public: true)
+    fn health() -> explorer_core.HealthResponse
+
+    @http.get(path: "/api/v1/search")
+    @http.query_params(q: "q", limit: "limit")
+    fn search(q: str, limit: u64) -> explorer_core.SearchResponse
+
+    @http.get(path: "/api/v1/list")
+    @http.query_params(path: "path")
+    fn list(path: str) -> explorer_core.DirectoryListing
+
+    @http.post(path: "/api/v1/index", status: 202)
+    @http.body(request)
+    fn index(request: explorer_core.RootRequest) -> explorer_core.IndexSummary
+}
+
+layer Explorer.Local(move db_path: str): Explorer needs { std.sys.Fs } {
+    fn health() -> explorer_core.HealthResponse {
+        let db = bsqlite.Database.open(db_path) catch {
+            _ => return explorer_core.HealthResponse {
+                status: "empty",
+                version: "0.1.0",
+                indexed_files: 0,
+            }
+        }
+        defer bsqlite.Database.close(move db)
+        let total = indexed_count(mut db) catch { _ => 0u64 }
+        explorer_core.HealthResponse {
+            status: "ready",
+            version: "0.1.0",
+            indexed_files: total,
+        }
+    }
+
+    fn search(q: str, limit: u64) -> explorer_core.SearchResponse {
+        let db = bsqlite.Database.open(db_path) catch {
+            _ => return explorer_core.SearchResponse {
+                query: q.clone(),
+                results: [],
+                indexed_files: 0,
+                error: .Some("The metadata index has not been initialized."),
+            }
+        }
+        defer bsqlite.Database.close(move db)
+        search_database(mut db, q, limit) catch {
+            _ => explorer_core.SearchResponse {
+                query: q.clone(),
+                results: [],
+                indexed_files: 0,
+                error: .Some("Metadata search failed."),
+            }
+        }
+    }
+
+    fn list(path: str) -> explorer_core.DirectoryListing {
+        let entries = std.sys.Fs.list(path) catch {
+            _ => return explorer_core.DirectoryListing {
+                path: path.clone(),
+                entries: [],
+                error: .Some("The folder could not be listed. Check that it exists and is accessible."),
+            }
+        }
+        let results: Vec<explorer_core.DirectoryEntry> = []
+        for entry in entries {
+            let full_path = std.path.join_in(std.path.host_flavor(), path, entry.name)
+            let stat = std.sys.Fs.lstat(full_path) catch { _ => continue }
+            let kind: u8 = match entry.kind {
+                .File => 1u8,
+                .Dir => 2u8,
+                .Symlink => 3u8,
+                .Other => 4u8,
+            }
+            results.push(explorer_core.DirectoryEntry {
+                name: entry.name.clone(),
+                path: full_path,
+                kind: kind,
+                size: stat.len,
+                modified_ns: stat.modified.ns,
+                hidden: entry.hidden,
+            })
+        }
+        explorer_core.DirectoryListing {
+            path: path.clone(),
+            entries: results,
+            error: .None,
+        }
+    }
+
+    fn index(request: explorer_core.RootRequest) -> explorer_core.IndexSummary {
+        let db = bsqlite.Database.open_rw(db_path) catch {
+            _ => return explorer_core.IndexSummary {
+                root: request.path.clone(),
+                indexed: 0,
+                errors: 1,
+            }
+        }
+        defer bsqlite.Database.close(move db)
+        scan_root(mut db, request.path.clone()) catch {
+            _ => explorer_core.IndexSummary {
+                root: request.path.clone(),
+                indexed: 0,
+                errors: 1,
+            }
+        }
+    }
+}

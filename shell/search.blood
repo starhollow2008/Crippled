@@ -1,0 +1,97 @@
+namespace explorer_shell
+
+priv fn row_i64(row: view bsqlite.OutRow, column: u64) -> i64 {
+    let value = row.vals.get_cloned(column) ?? bsqlite.OwnedVal.Null
+    match value {
+        .Int(number) => number,
+        _ => 0,
+    }
+}
+
+priv fn row_text(row: view bsqlite.OutRow, column: u64) -> str fails { std.Malformed } {
+    let value = row.vals.get_cloned(column) ?? bsqlite.OwnedVal.Null
+    match value {
+        .Text(bytes) => std.text.from_utf8(bytes)?,
+        _ => "",
+    }
+}
+
+priv fn indexed_count(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT COUNT(*) FROM files")?
+    if rows.rows.is_empty() {
+        return 0
+    }
+    let row = rows.rows.get_cloned(0) ?? return 0
+    let value = row_i64(row, 0)
+    if value < 0 { 0 } else { value.to_u64() }
+}
+
+/// Search the persisted metadata index. Candidate selection uses the composite
+/// (gram width, gram, file id) index; `instr` verifies the original substring.
+pub fn search_database(
+    mut db: bsqlite.Database,
+    query: str,
+    limit: u64,
+) -> explorer_core.SearchResponse needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let total = indexed_count(mut db)?
+    let normalized = explorer_core.normalize_query(query)
+    if normalized.is_empty() {
+        return explorer_core.SearchResponse {
+            query: query.clone(),
+            results: [],
+            indexed_files: total,
+            error: .None,
+        }
+    }
+    let char_count = normalized.char_count()
+    let width = if char_count >= 3 { 3u64 } else { char_count }
+    let grams = explorer_core.ngrams(normalized, width)
+    if grams.is_empty() {
+        return explorer_core.SearchResponse {
+            query: query.clone(),
+            results: [],
+            indexed_files: total,
+            error: .None,
+        }
+    }
+    let slots: Vec<str> = []
+    for _ in 0..grams.len() {
+        slots.push("?")
+    }
+    let placeholders = std.text.join(slots, ",")
+    let sql = "SELECT f.id, f.path, f.name, f.extension, f.kind, f.size, f.modified_ns, CASE WHEN f.name_folded = ? THEN 400 WHEN substr(f.name_folded, 1, length(?)) = ? THEN 300 WHEN instr(f.name_folded, ?) > 0 THEN 200 ELSE 100 END AS score FROM files f JOIN file_grams g ON g.file_id = f.id WHERE g.width = ? AND g.gram IN (${placeholders}) GROUP BY f.id HAVING COUNT(DISTINCT g.gram) = ? AND (instr(f.name_folded, ?) > 0 OR instr(f.path_folded, ?) > 0) ORDER BY score DESC, f.name_folded ASC, f.path_folded ASC LIMIT ?"
+    let params: Vec<bsqlite.OwnedVal> = []
+    params.push(bsqlite.OwnedVal.Text(std.bytes.of_str(normalized)))
+    params.push(bsqlite.OwnedVal.Text(std.bytes.of_str(normalized)))
+    params.push(bsqlite.OwnedVal.Text(std.bytes.of_str(normalized)))
+    params.push(bsqlite.OwnedVal.Text(std.bytes.of_str(normalized)))
+    params.push(bsqlite.OwnedVal.Int(width.to_i64()))
+    for gram in grams {
+        params.push(bsqlite.OwnedVal.Text(std.bytes.of_str(gram)))
+    }
+    params.push(bsqlite.OwnedVal.Int(grams.len().to_i64()))
+    params.push(bsqlite.OwnedVal.Text(std.bytes.of_str(normalized)))
+    params.push(bsqlite.OwnedVal.Text(std.bytes.of_str(normalized)))
+    let safe_limit = if limit == 0 { 50u64 } else if limit > 1000 { 1000u64 } else { limit }
+    params.push(bsqlite.OwnedVal.Int(safe_limit.to_i64()))
+    let rows = db.query_params(sql, params.view_of())?
+    let hits: Vec<explorer_core.SearchHit> = []
+    for row in rows.rows {
+        hits.push(explorer_core.SearchHit {
+            id: row_i64(row, 0),
+            path: row_text(row, 1)?,
+            name: row_text(row, 2)?,
+            extension: row_text(row, 3)?,
+            kind: row_i64(row, 4).to_u8(),
+            size: row_i64(row, 5).to_u64(),
+            modified_ns: row_i64(row, 6),
+            score: row_i64(row, 7).to_u64(),
+        })
+    }
+    explorer_core.SearchResponse {
+        query: query.clone(),
+        results: hits,
+        indexed_files: total,
+        error: .None,
+    }
+}

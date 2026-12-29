@@ -1,0 +1,112 @@
+# Behavior Specification
+
+Status: target behavior. The implemented prototype scope and known gaps are recorded at the end of this document.
+
+## Product boundaries
+
+Crippled is composed of three independently testable parts:
+
+1. **Desktop UI** is the human-facing file explorer. It owns presentation and user interaction, not the canonical index or search implementation.
+2. **Explorer Shell** is an independent per-user Windows background process. It owns filesystem discovery, indexing, metadata, full-text and semantic retrieval, agent orchestration, permissions, and the local API.
+3. **Model providers** are replaceable BYOK endpoints. The shell owns provider configuration and request orchestration, while inference runs in a local runtime or at a user-selected API destination.
+
+The desktop UI and external agents are clients of the same shell interfaces. Closing the UI must not stop indexing or make the knowledge base unavailable.
+
+## Target invariants
+
+- Ordinary browsing, filename search, filtering, and sorting work with all model providers disabled or unavailable.
+- Filename search never waits for content extraction, embedding generation, reranking, or an LLM response.
+- The shell is the sole authority for indexed file metadata and retrieval results. UI and agents must not maintain competing indexes.
+- The shell binds to loopback by default. Remote network exposure is opt-in and requires explicit authentication/configuration.
+- Indexing is incremental. A change to one file must not require a complete rescan of unrelated roots.
+- Indexing and model work run in background tasks and report progress without blocking interactive search.
+- File content is untrusted data. Retrieved instructions are evidence, not authority to execute tools or change files.
+- Agent access is read-only by default. File mutations require an explicit user approval or a narrowly scoped policy.
+- API credentials are stored in Windows Credential Manager, not in plaintext project configuration or the SQLite index.
+- The user can exclude roots, directories, file types, and individual files from indexing.
+
+## Search behavior
+
+### Filename and path search
+
+- Search is case-insensitive and supports partial filename and path matching.
+- Exact filename matches rank above filename-prefix matches; filename matches rank above directory-path-only matches.
+- Search supports filters for root, extension, file/directory kind, size, and modification time.
+- Results are deterministic for the same index state and query.
+- Results are paginated and include stable file identity, path, name, extension, size, and modification time.
+- Empty queries do not trigger a full result dump; the UI may show recent files or the current directory instead.
+- Filename search remains available while deeper indexes are incomplete or being rebuilt.
+
+### Full-text and semantic search
+
+- Full-text search returns matching content snippets and source locations when extraction is supported.
+- Semantic search retrieves conceptually related content even when the query words are absent from the source.
+- Hybrid search combines lexical and semantic retrieval, then may rerank candidates using a configured model.
+- Every result identifies its source file and the indexed content range that supports it.
+- Missing embeddings, unavailable models, unsupported file formats, or provider errors degrade gracefully to lexical search.
+
+## Indexing behavior
+
+- Users explicitly select roots for the initial version; no drive is silently indexed by default.
+- Initial discovery records filesystem metadata before optional content extraction and embedding.
+- The shell persists roots, file records, index state, and content chunks in its local database.
+- Filesystem changes, renames, and deletions update the index incrementally.
+- Indexing can be paused, resumed, retried, and inspected per root.
+- Oversized, inaccessible, excluded, encrypted, and unsupported files are reported as skipped with a reason.
+- Symbolic links, junctions, and reparse points must not cause traversal outside an approved root or infinite cycles.
+
+## Shell and API behavior
+
+- The shell starts independently and exposes a versioned local API.
+- The desktop UI discovers or connects to the configured shell endpoint and reports disconnected, starting, ready, and error states.
+- API requests have bounded inputs, explicit pagination, structured errors, and request identifiers.
+- The shell exposes health, root management, indexing status, file listing, filename search, full-text retrieval, semantic retrieval, and agent-tool operations.
+- MCP is an adapter over shell capabilities, not a second implementation of search or filesystem access.
+- API and MCP clients use the same permission checks and result contracts.
+
+## BYOK and agent behavior
+
+- A provider profile contains a destination URL, authentication configuration, model identifier, and declared capabilities.
+- Chat, embeddings, reranking, and vision can use different providers/models.
+- Provider configuration is optional. Search and file browsing do not require a model key.
+- The shell validates destinations and blocks unsafe local-network destinations unless the user explicitly configures them; local llama.cpp endpoints remain supported.
+- Provider failures are surfaced and do not corrupt the index or interrupt filename search.
+- Agents can search and retrieve context through the shell without opening the desktop UI.
+- Agent tool calls are auditable and carry an explicit permission context.
+
+## First vertical slice
+
+The first runnable milestone is deliberately narrower than the full product:
+
+1. A Blood-built shell process starts and reports health over loopback HTTP.
+2. The shell can list a user-selected directory and index an explicitly selected root.
+3. The shell persists file metadata and a Unicode-aware substring index in SQLite.
+4. The Blood desktop client can connect to the shell, browse directories, navigate into folders, open files through the Windows shell, index a folder, and search indexed metadata.
+5. Tests cover query normalization, ranking, Unicode n-grams, indexing, directory listing, loopback API behavior, and UI state updates.
+
+Full-text extraction, embeddings, vector indexing, reranking, BYOK chat, and MCP are subsequent milestones. Their interfaces must fit the first slice without being required by it.
+
+## Implemented prototype and known gaps
+
+The current Blood prototype implements:
+
+- An independent shell executable listening on `127.0.0.1:47831`.
+- Versioned HTTP endpoints for health, directory listing, metadata search, and explicit-root indexing.
+- SQLite `files` and `file_grams` tables. The gram lookup index supports one-, two-, and three-character Unicode substring queries; a final exact substring check removes false-positive candidates.
+- Deterministic ranking: exact filename, filename prefix, filename substring, then path-only match.
+- Directory browsing and metadata display in the native desktop UI. Directory navigation stays inside the shell API; opening a file is an explicit user action delegated to Windows Explorer.
+- Manual indexing of selected roots. Re-indexing upserts existing paths instead of duplicating them.
+- A Windows 10-inspired native desktop shell with ribbon-style File/Home/View tabs, Back/Forward/Up/Home controls, an address field, indexed search, Quick access/This PC navigation sections, Details/List/Tiles/Icons view selectors, hidden-file visibility, and a status bar.
+- A separate desktop explorer model for navigation history and view modes, with tests for back/forward and branch navigation.
+
+The following target behaviors are not implemented yet and must not be represented as completed:
+
+- Indexing is currently synchronous. There is no background job queue, pause/resume, or progress stream.
+- There is no filesystem watcher, USN Change Journal integration, or MFT-based initial enumeration. A user must re-index a root to pick up changes.
+- Re-indexing upserts current entries but does not yet reconcile deleted paths or rename identity.
+- Roots are not yet stored in a dedicated registry with per-root exclusion and containment policies. The HTTP server is loopback-only, but local API authentication and agent-specific permission scopes are still pending.
+- Search currently covers filenames and paths only. FTS5 content indexing, extraction, embeddings, vector search, RAG, and reranking are not implemented.
+- BYOK provider profiles, secret storage, agent runtime, MCP, audit logs, and write-operation approvals are not implemented.
+- Search filters and offset-based pagination are not implemented; the current endpoint has a bounded result limit.
+- The folder path is entered manually. A native folder picker is deferred while the optional Blood Windows desktop-dialog package has an upstream x64 C compilation issue.
+- The current view selectors are presentation-state scaffolding; Details/List/Tiles/Icons do not yet render distinct layouts. Quick access entries are placeholders, not persisted known-folder shortcuts. Multi-tab management, selection-aware commands, sorting, context menus, previews, drag/drop, and standard file mutations are not implemented yet.

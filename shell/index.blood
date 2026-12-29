@@ -1,0 +1,90 @@
+namespace explorer_shell
+
+/// Create the metadata and trigram tables. The trigram index makes substring
+/// search selective before the final exact `instr` check.
+pub fn ensure_schema(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "CREATE TABLE IF NOT EXISTS files (id INTEGER PRIMARY KEY, root TEXT NOT NULL, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, name_folded TEXT NOT NULL, path_folded TEXT NOT NULL, extension TEXT NOT NULL, kind INTEGER NOT NULL, size INTEGER NOT NULL, modified_ns INTEGER NOT NULL)",
+        [],
+    )?
+    let _ = db.exec_params(
+        "CREATE TABLE IF NOT EXISTS file_grams (file_id INTEGER NOT NULL, width INTEGER NOT NULL, gram TEXT NOT NULL, PRIMARY KEY(file_id, width, gram)) WITHOUT ROWID",
+        [],
+    )?
+    let _ = db.exec_params(
+        "CREATE INDEX IF NOT EXISTS file_grams_lookup ON file_grams(width, gram, file_id)",
+        [],
+    )?
+    let _ = db.exec_params(
+        "CREATE INDEX IF NOT EXISTS files_root_lookup ON files(root, name_folded)",
+        [],
+    )?
+    ()
+}
+
+priv fn add_gram(mut db: bsqlite.Database, file_id: i64, width: u64, gram: str) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "INSERT OR IGNORE INTO file_grams(file_id, width, gram) VALUES(?, ?, ?)",
+        [
+            bsqlite.OwnedVal.Int(file_id),
+            bsqlite.OwnedVal.Int(width.to_i64()),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(gram)),
+        ],
+    )?
+    ()
+}
+
+/// Insert or refresh one indexed file and rebuild its small filename/path gram set.
+pub fn index_record(
+    mut db: bsqlite.Database,
+    root: str,
+    path: str,
+    name: str,
+    extension: str,
+    kind: u8,
+    size: u64,
+    modified_ns: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let name_folded = explorer_core.normalize_query(name)
+    let path_folded = explorer_core.normalize_query(path)
+    let _ = db.exec_params(
+        "INSERT INTO files(root, path, name, name_folded, path_folded, extension, kind, size, modified_ns) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET root=excluded.root, name=excluded.name, name_folded=excluded.name_folded, path_folded=excluded.path_folded, extension=excluded.extension, kind=excluded.kind, size=excluded.size, modified_ns=excluded.modified_ns",
+        [
+            bsqlite.OwnedVal.Text(std.bytes.of_str(root)),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(path)),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(name)),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(name_folded)),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(path_folded)),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(extension)),
+            bsqlite.OwnedVal.Int(kind.to_i64()),
+            bsqlite.OwnedVal.Int(size.to_i64()),
+            bsqlite.OwnedVal.Int(modified_ns),
+        ],
+    )?
+    let rows = db.query_params(
+        "SELECT id FROM files WHERE path = ?",
+        [bsqlite.OwnedVal.Text(std.bytes.of_str(path))],
+    )?
+    if rows.rows.is_empty() {
+        return 0
+    }
+    let row = rows.rows.get_cloned(0) ?? return 0
+    let id_value = row.vals.get_cloned(0) ?? bsqlite.OwnedVal.Null
+    let id = match id_value {
+        .Int(value) => value,
+        _ => 0,
+    }
+    let _ = db.exec_params(
+        "DELETE FROM file_grams WHERE file_id = ?",
+        [bsqlite.OwnedVal.Int(id)],
+    )?
+    for width in 1..4 {
+        for gram in explorer_core.ngrams(name_folded, width) {
+            add_gram(mut db, id, width, gram)?
+        }
+        for gram in explorer_core.ngrams(path_folded, width) {
+            add_gram(mut db, id, width, gram)?
+        }
+    }
+    id
+}

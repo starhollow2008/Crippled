@@ -1,0 +1,68 @@
+namespace explorer_desktop
+
+/// File presentation modes modeled after the Windows 10 Explorer View menu.
+@derive(Copy, Eq)
+pub enum ViewMode {
+    Details,
+    List,
+    Tiles,
+    LargeIcons,
+}
+
+/// Sort keys shared by the details view and search results.
+@derive(Copy, Eq)
+pub enum SortKey {
+    Name,
+    Type,
+    Size,
+    Modified,
+}
+
+/// One independent navigation tab. The shell remains the owner of indexed state.
+pub struct ExplorerTab {
+    pub id: u64,
+    pub path: str,
+    pub label: str,
+}
+
+/// Pure navigation history; callers update the visible location after each transition.
+pub struct NavigationHistory {
+    pub back: Vec<str> = [],
+    pub forward: Vec<str> = [],
+}
+
+pub fn NavigationHistory.new() -> NavigationHistory {
+    NavigationHistory { back: [], forward: [] }
+}
+
+pub fn NavigationHistory.visit(mut h: NavigationHistory, current: str, next: str) {
+    if current == next { return }
+    h.back.push(current.clone())
+    h.forward.clear()
+}
+
+pub fn NavigationHistory.go_back(mut h: NavigationHistory, current: str) -> Option<str> {
+    if h.back.is_empty() { return .None }
+    let previous = h.back.pop() ?? return .None
+    h.forward.push(current.clone())
+    .Some(previous)
+}
+
+pub fn NavigationHistory.go_forward(mut h: NavigationHistory, current: str) -> Option<str> {
+    if h.forward.is_empty() { return .None }
+    let next = h.forward.pop() ?? return .None
+    h.back.push(current.clone())
+    .Some(next)
+}
+
+test "navigation history supports back, forward, and branch replacement" {
+    let history = NavigationHistory.new()
+    history.visit("C:\\Users", "C:\\Users\\Star")
+    history.visit("C:\\Users\\Star", "C:\\Projects")
+    assert history.go_back("C:\\Projects") == .Some("C:\\Users\\Star")
+    assert history.go_forward("C:\\Users\\Star") == .Some("C:\\Projects")
+    assert history.go_back("C:\\Projects") == .Some("C:\\Users\\Star")
+    history.visit("C:\\Users\\Star", "C:\\Temp")
+    assert history.forward.is_empty()
+    assert history.go_back("C:\\Temp") == .Some("C:\\Users\\Star")
+}

@@ -1,0 +1,40 @@
+namespace explorer_shell
+
+test "loopback API indexes a selected root and searches it" {
+    provide { std.sys.MemFs, Explorer.Local("/crippled.db"), Explorer.Http.App, http.Call.Loopback } {
+        std.sys.Fs.create_dir("/api-root")?
+        std.sys.write_text("/api-root/alpha-notes.txt", "alpha notes")?
+        let api = Explorer.Http.Client { base: "http://local" }
+        let initial = api.health()?
+        assert initial.status == "empty"
+        let summary = api.index(explorer_core.RootRequest { path: "/api-root" })?
+        assert summary.indexed >= 1
+        let response = api.search("alpha", 10)?
+        assert response.error.is_none()
+        assert response.results.len() == 1
+        assert response.results[0].name == "alpha-notes.txt"
+        let ready = api.health()?
+        assert ready.status == "ready"
+        assert ready.indexed_files >= 1
+    }
+}
+
+test "loopback API lists a directory with file metadata" {
+    provide { std.sys.MemFs, Explorer.Local("/crippled-list.db"), Explorer.Http.App, http.Call.Loopback } {
+        std.sys.Fs.create_dir("/browse")?
+        std.sys.Fs.create_dir("/browse/folder")?
+        std.sys.write_text("/browse/alpha.txt", "alpha")?
+        let api = Explorer.Http.Client { base: "http://local" }
+        let listing = api.list("/browse")?
+        assert listing.error.is_none()
+        assert listing.entries.len() == 2
+        let found_file = false
+        let found_folder = false
+        for entry in listing.entries {
+            if entry.name == "alpha.txt" && entry.kind == 1 { found_file = true }
+            if entry.name == "folder" && entry.kind == 2 { found_folder = true }
+        }
+        assert found_file
+        assert found_folder
+    }
+}

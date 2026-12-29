@@ -1,0 +1,15 @@
+namespace explorer_shell
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let local_app_data = std.sys.Env.var("LOCALAPPDATA") ?? "C:\\Users\\Public\\AppData\\Local"
+        let data_dir = "${local_app_data}\\Crippled"
+        let db_path = "${data_dir}\\index.db"
+        let _ = std.sys.Fs.create_dir(data_dir) catch { _ => () }
+        provide { Explorer.Local(db_path), Explorer.Http.App } {
+            std.sys.Stdio.eprintln("Crippled Explorer Shell listening on http://127.0.0.1:${explorer_core.SHELL_PORT}")
+            http.serve(explorer_core.SHELL_PORT)?
+        }
+    }
+    0
+}

@@ -1,0 +1,112 @@
+namespace explorer_core
+
+pub const SHELL_PORT: u16 = 47831u16
+pub const API_PREFIX: str = "/api/v1"
+
+@derive(std.Json, Eq)
+pub struct HealthResponse {
+    pub status: str,
+    pub version: str,
+    pub indexed_files: u64,
+}
+
+@derive(std.Json)
+pub struct SearchHit {
+    pub id: i64,
+    pub path: str,
+    pub name: str,
+    pub extension: str,
+    pub kind: u8,
+    pub size: u64,
+    pub modified_ns: i64,
+    pub score: u64,
+}
+
+@derive(std.Json)
+pub struct SearchResponse {
+    pub query: str,
+    pub results: Vec<SearchHit>,
+    pub indexed_files: u64,
+    pub error: Option<str>,
+}
+
+@derive(std.Json)
+pub struct IndexSummary {
+    pub root: str,
+    pub indexed: u64,
+    pub errors: u64,
+}
+
+@derive(std.Json)
+pub struct RootRequest {
+    pub path: str,
+}
+
+@derive(std.Json)
+pub struct DirectoryEntry {
+    pub name: str,
+    pub path: str,
+    pub kind: u8,
+    pub size: u64,
+    pub modified_ns: i64,
+    pub hidden: bool,
+}
+
+@derive(std.Json)
+pub struct DirectoryListing {
+    pub path: str,
+    pub entries: Vec<DirectoryEntry>,
+    pub error: Option<str>,
+}
+
+/// Trims a search query and folds it for case-insensitive matching.
+pub fn normalize_query(query: str) -> str {
+    std.text.lower(query.trim())
+}
+
+/// Scores a filename/path match. Higher scores represent stronger name matches.
+/// Zero means the query is empty or the candidate does not match.
+pub fn filename_match_score(name: str, path: str, query: str) -> u64 {
+    let q = normalize_query(query)
+    if q.is_empty() {
+        return 0
+    }
+    let n = std.text.lower(name)
+    let p = std.text.lower(path)
+    if n == q {
+        400
+    } else if n.starts_with(q) {
+        300
+    } else if n.contains(q) {
+        200
+    } else if p.contains(q) {
+        100
+    } else {
+        0
+    }
+}
+
+/// Returns unique consecutive Unicode-character grams in source order.
+pub fn ngrams(text: str, width: u64) -> Vec<str> {
+    if width == 0 {
+        return []
+    }
+    let offsets: Vec<u64> = []
+    for (at, _) in std.text.char_indices(text) {
+        offsets.push(at)
+    }
+    offsets.push(text.len())
+    if offsets.len() <= width {
+        return []
+    }
+    let seen: Set<str> = Set.new()
+    let grams: Vec<str> = []
+    for i in 0..(offsets.len() - width) {
+        let gram_view: view str = text[offsets[i]..offsets[i + width]]
+        let gram = gram_view.to_owned()
+        if seen.insert(gram.clone()) {
+            grams.push(gram)
+        }
+    }
+    grams
+}

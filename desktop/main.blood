@@ -1,0 +1,495 @@
+namespace explorer_desktop
+
+const SHELL_BASE: str = "http://127.0.0.1:47831"
+
+enum Msg {
+    QueryChanged(str),
+    PathChanged(str),
+    Select(str),
+    Navigate(str),
+    Back,
+    Forward,
+    Home,
+    ToggleHidden,
+    SetView(ViewMode),
+    Browse,
+    Up,
+    OpenFile(str),
+    Search,
+    IndexRoot,
+    Refresh,
+}
+
+struct State {
+    query: str = "",
+    current_path: str = "",
+    status: str = "Checking Explorer Shell...",
+    error: str = "",
+    indexed_files: u64 = 0,
+    results: Vec<explorer_core.SearchHit> = [],
+    entries: Vec<explorer_core.DirectoryEntry> = [],
+    history: NavigationHistory = NavigationHistory {},
+    selected_path: str = "",
+    show_hidden: bool = false,
+    view_mode: ViewMode = ViewMode.Details,
+}
+
+/// The desktop client can resolve only the loopback address. This deliberately
+/// prevents the file-explorer UI's local API client from becoming a general proxy.
+layer LocalShellLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "127.0.0.1" || host == "localhost" {
+            ["127.0.0.1"]
+        } else {
+            fail http.FetchError.NoAddress { host: host.clone() }
+        }
+    }
+}
+
+priv fn fetch_health() -> Option<explorer_core.HealthResponse> needs { http.Call, http.Client } {
+    let response = http.Client.execute(http.ClientRequest.get("${SHELL_BASE}${explorer_core.API_PREFIX}/health")) catch { _ => return .None }
+    if response.status != 200u16 { return .None }
+    let body = std.text.from_utf8(response.body) catch { _ => return .None }
+    let decoded = std.json.decode<explorer_core.HealthResponse>(body) catch { _ => return .None }
+    .Some(decoded)
+}
+
+priv fn fetch_search(query: str) -> Option<explorer_core.SearchResponse> needs { http.Call, http.Client } {
+    let url = std.text.with_capacity(128u64 + query.len())
+    url.push("${SHELL_BASE}${explorer_core.API_PREFIX}/search?q=")
+    std.url.encode_component(mut url, query)
+    url.push("&limit=100")
+    let response = http.Client.execute(http.ClientRequest.get(url)) catch { _ => return .None }
+    if response.status != 200u16 { return .None }
+    let body = std.text.from_utf8(response.body) catch { _ => return .None }
+    let decoded = std.json.decode<explorer_core.SearchResponse>(body) catch { _ => return .None }
+    .Some(decoded)
+}
+
+priv fn fetch_list(path: str) -> Option<explorer_core.DirectoryListing> needs { http.Call, http.Client } {
+    let url = std.text.with_capacity(128u64 + path.len())
+    url.push("${SHELL_BASE}${explorer_core.API_PREFIX}/list?path=")
+    std.url.encode_component(mut url, path)
+    let response = http.Client.execute(http.ClientRequest.get(url)) catch { _ => return .None }
+    if response.status != 200u16 { return .None }
+    let body = std.text.from_utf8(response.body) catch { _ => return .None }
+    let decoded = std.json.decode<explorer_core.DirectoryListing>(body) catch { _ => return .None }
+    .Some(decoded)
+}
+
+priv fn fetch_index(root: str) -> Option<explorer_core.IndexSummary> needs { http.Call, http.Client } {
+    let url = "${SHELL_BASE}${explorer_core.API_PREFIX}/index"
+    let request = http.ClientRequest.post(url).with_json(explorer_core.RootRequest { path: root.clone() })
+    let response = http.Client.execute(request) catch { _ => return .None }
+    if response.status != 202u16 { return .None }
+    let body = std.text.from_utf8(response.body) catch { _ => return .None }
+    let decoded = std.json.decode<explorer_core.IndexSummary>(body) catch { _ => return .None }
+    .Some(decoded)
+}
+
+priv fn local_health() -> Option<explorer_core.HealthResponse> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    provide {
+        LocalShellLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        http.Call.FromClient,
+    } {
+        fetch_health()
+    }
+}
+
+priv fn local_search(query: str) -> Option<explorer_core.SearchResponse> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    provide {
+        LocalShellLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        http.Call.FromClient,
+    } {
+        fetch_search(query)
+    }
+}
+
+priv fn local_list(path: str) -> Option<explorer_core.DirectoryListing> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    provide {
+        LocalShellLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        http.Call.FromClient,
+    } {
+        fetch_list(path)
+    }
+}
+
+priv fn local_index(root: str) -> Option<explorer_core.IndexSummary> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    provide {
+        LocalShellLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        http.Call.FromClient,
+    } {
+        fetch_index(root)
+    }
+}
+
+priv fn parent_path(path: str) -> str {
+    std.path.parent_in(std.path.host_flavor(), path) catch { _ => path.clone() }
+}
+
+priv fn open_file(path: str) -> bool needs { std.sys.Process } {
+    let _ = std.sys.Process.run(std.sys.argv_command(["explorer.exe", path.clone()])) catch { _ => return false }
+    true
+}
+
+/// Consistent compact Windows 10-style command button used by every Explorer module.
+fn explorer_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 3.0 }, .Light, move msg)
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.light()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(8.0) })
+    let sidebar = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(10.0), border_w: 1.0, border: .Some(t.border) })
+    let title = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let brand = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_BOLD), color: .Some(t.text) })
+    let heading = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let muted = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let field_style = v.style(ui.Style { bg: .Some(t.surface), color: .Some(t.text), border_w: 1.0, border: .Some(t.border), radius: 7.0, pad: ui.Insets.xy(10.0, 6.0) })
+    let result_card = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(10.0, 5.0), border_w: 1.0, border: .Some(t.border) })
+    v.col("app", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: root }) { mut v =>
+        v.row("window-heading", ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text("brand", "Crippled", brand)
+            v.text("subtitle", "File Explorer", muted)
+            v.space()
+            v.text("shell-status", s.status, muted)
+        }
+        v.row("tabs", ui.Box { h: .Fixed(30.0), align: .Center, gap: 4.0 }) { mut v =>
+            explorer_button(mut v, "tab-files", "File", .Refresh)
+            explorer_button(mut v, "tab-home", "Home", .Home)
+            explorer_button(mut v, "tab-view", "View", .ToggleHidden)
+            v.space()
+            explorer_button(mut v, "tab-knowledge", "Knowledge", .Refresh)
+        }
+        v.row("ribbon", ui.Box { h: .Fixed(38.0), align: .Center, gap: 6.0, style: sidebar }) { mut v =>
+            explorer_button(mut v, "ribbon-back", "←", .Back)
+            explorer_button(mut v, "ribbon-forward", "→", .Forward)
+            explorer_button(mut v, "ribbon-up", "↑", .Up)
+            explorer_button(mut v, "ribbon-home", "Home", .Home)
+            v.space()
+            explorer_button(mut v, "ribbon-refresh", "Refresh", .Refresh)
+            explorer_button(mut v, "ribbon-index", "Index folder", .IndexRoot)
+        }
+        v.row("address", ui.Box { h: .Fixed(38.0), gap: 6.0, align: .Center }) { mut v =>
+            v.text("address-label", "Address", muted)
+            v.field("current-path", "Enter folder path", s.current_path, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: field_style }, { move value => .PathChanged(move value) })
+            explorer_button(mut v, "address-go", "Go", .Browse)
+            v.field("query", "Search this PC", s.query, ui.FieldSpec { w: .Fixed(230.0), h: .Fixed(34.0), style: field_style }, { move value => .QueryChanged(move value) })
+            explorer_button(mut v, "search-button", "Search", .Search)
+        }
+        v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        v.col("sidebar", ui.Box { w: .Fixed(190.0), h: .Fill, gap: 8.0, style: sidebar }) { mut v =>
+            v.text("quick-access", "Quick access", heading)
+            explorer_button(mut v, "nav-desktop", "Desktop", .Home)
+            explorer_button(mut v, "nav-documents", "Documents", .Home)
+            explorer_button(mut v, "nav-downloads", "Downloads", .Home)
+            explorer_button(mut v, "nav-pictures", "Pictures", .Home)
+            ui.kit.divider_h(mut v, "nav-divider", .Light)
+            v.text("this-pc", "This PC", heading)
+            explorer_button(mut v, "nav-current", "Current folder", .Browse)
+            v.space()
+            v.text("knowledge-label", "KNOWLEDGE", heading)
+            v.text("indexed-count", "${s.indexed_files} indexed entries", muted)
+            explorer_button(mut v, "refresh-index", "Refresh index", .Refresh)
+        }
+        v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            v.row("header", ui.Box { h: .Fixed(38.0), align: .Center }) { mut v =>
+                v.text("page-title", if s.query.is_empty() { s.current_path } else { "Search results" }, title)
+                v.space()
+                v.text("page-status", s.status, muted)
+            }
+            if !s.error.is_empty() {
+                v.text("error", s.error, muted)
+            }
+            v.row("results-header", ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
+                v.text("results-title", if s.query.is_empty() { "Folder contents" } else { "Search results" }, heading)
+                v.space()
+                explorer_button(mut v, "view-details", "Details", .SetView(ViewMode.Details))
+                explorer_button(mut v, "view-list", "List", .SetView(ViewMode.List))
+                explorer_button(mut v, "view-tiles", "Tiles", .SetView(ViewMode.Tiles))
+                explorer_button(mut v, "view-icons", "Icons", .SetView(ViewMode.LargeIcons))
+                explorer_button(mut v, "show-hidden", if s.show_hidden { "Hide hidden" } else { "Show hidden" }, .ToggleHidden)
+                v.text("results-count", if s.query.is_empty() { "${s.entries.len()} items" } else { "${s.results.len()} matches" }, muted)
+            }
+            v.scroll("results", ui.Box.fill()) { mut v =>
+                if s.query.is_empty() {
+                    if s.entries.is_empty() {
+                        v.col("empty-folder", ui.Box { h: .Fixed(120.0), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                            v.text("empty-title", "No folder contents to show", heading)
+                            v.text("empty-detail", "Enter a folder path above and press Go.", muted)
+                        }
+                    } else {
+                        for i in 0..s.entries.len() {
+                            if s.show_hidden || !s.entries[i].hidden {
+                            v.row_ix(i, ui.Box { h: .Fixed(42.0), gap: 12.0, style: result_card, align: .Center }) { mut v =>
+                                v.on_click(.Select(s.entries[i].path.clone()))
+                                v.col("details", ui.Box { gap: 3.0 }) { mut v =>
+                                    if s.entries[i].kind == 2 {
+                                        explorer_button(mut v, "folder", s.entries[i].name, .Navigate(s.entries[i].path.clone()))
+                                    } else {
+                                    v.text("name", s.entries[i].name, heading)
+                                    }
+                                    v.text("path", s.entries[i].path, muted)
+                                }
+                                v.space()
+                                v.text("kind", if s.entries[i].kind == 2 { "Folder" } else { "File" }, muted)
+                                v.text("size", "${s.entries[i].size} B", muted)
+                                if s.entries[i].kind != 2 {
+                                    explorer_button(mut v, "open", "Open", .OpenFile(s.entries[i].path.clone()))
+                                }
+                            }
+                            }
+                        }
+                    }
+                } else {
+                    if s.results.is_empty() {
+                        v.col("empty-search", ui.Box { h: .Fixed(120.0), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                            v.text("empty-title", "No matching files", heading)
+                            v.text("empty-detail", "Try another filename, folder, or partial phrase.", muted)
+                        }
+                    } else {
+                        for i in 0..s.results.len() {
+                            v.row_ix(i, ui.Box { h: .Fixed(42.0), gap: 12.0, style: result_card, align: .Center }) { mut v =>
+                                v.on_click(.Select(s.results[i].path.clone()))
+                                v.col("details", ui.Box { gap: 3.0 }) { mut v =>
+                                    v.text("name", s.results[i].name, heading)
+                                    v.text("path", s.results[i].path, muted)
+                                }
+                                v.space()
+                                v.text("size", "${s.results[i].size} B", muted)
+                                explorer_button(mut v, "open", "Open", .OpenFile(s.results[i].path.clone()))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        }
+        v.row("status-bar", ui.Box { h: .Fixed(24.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text("status-items", "${s.entries.len()} items", muted)
+            v.space()
+            v.text("status-view", match s.view_mode { .Details => "Details", .List => "List", .Tiles => "Tiles", .LargeIcons => "Large icons" }, muted)
+        }
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Env } {
+    match move msg {
+        .QueryChanged(query) => s.query = move query,
+        .PathChanged(path) => s.current_path = move path,
+        .Select(path) => s.selected_path = move path,
+        .SetView(mode) => s.view_mode = mode,
+        .ToggleHidden => s.show_hidden = !s.show_hidden,
+        .Home => {
+            let home = std.sys.Env.var("USERPROFILE") ?? "C:\\"
+            s.history.visit(s.current_path.clone(), home.clone())
+            s.current_path = home
+            s.query = ""
+            match local_list(s.current_path.clone()) {
+                .Some(listing) => s.entries = move listing.entries,
+                .None => (),
+            }
+        },
+        .Back => {
+            if s.history.go_back(s.current_path.clone()) is .Some(path) {
+                s.current_path = move path
+                s.query = ""
+                match local_list(s.current_path.clone()) {
+                    .Some(listing) => s.entries = move listing.entries,
+                    .None => (),
+                }
+            }
+        },
+        .Forward => {
+            if s.history.go_forward(s.current_path.clone()) is .Some(path) {
+                s.current_path = move path
+                s.query = ""
+                match local_list(s.current_path.clone()) {
+                    .Some(listing) => s.entries = move listing.entries,
+                    .None => (),
+                }
+            }
+        },
+        .Navigate(path) => {
+            s.history.visit(s.current_path.clone(), path.clone())
+            s.current_path = move path
+            s.query = ""
+            s.status = "Loading folder..."
+            match local_list(s.current_path.clone()) {
+                .Some(listing) => {
+                    s.entries = move listing.entries
+                    s.error = match move listing.error { .Some(error) => error, .None => "" }
+                    s.status = "Connected"
+                },
+                .None => {
+                    s.status = "Offline"
+                    s.error = "Could not reach Explorer Shell."
+                },
+            }
+        },
+        .Browse => {
+            if s.current_path.is_empty() {
+                s.error = "Enter an absolute folder path first."
+            } else {
+                s.history.visit(s.current_path.clone(), s.current_path.clone())
+                s.status = "Loading folder..."
+                match local_list(s.current_path.clone()) {
+                    .Some(listing) => {
+                        s.entries = move listing.entries
+                        s.error = match move listing.error { .Some(error) => error, .None => "" }
+                        s.status = "Connected"
+                    },
+                    .None => {
+                        s.status = "Offline"
+                        s.error = "Could not reach Explorer Shell."
+                    },
+                }
+            }
+        },
+        .Up => {
+            let parent = parent_path(s.current_path.clone())
+            if parent != s.current_path {
+                s.current_path = move parent
+                s.query = ""
+                match local_list(s.current_path.clone()) {
+                    .Some(listing) => {
+                        s.entries = move listing.entries
+                        s.error = match move listing.error { .Some(error) => error, .None => "" }
+                        s.status = "Connected"
+                    },
+                    .None => {
+                        s.status = "Offline"
+                        s.error = "Could not reach Explorer Shell."
+                    },
+                }
+            }
+        },
+        .OpenFile(path) => {
+            if open_file(path) {
+                s.error = ""
+            } else {
+                s.error = "Windows could not open that file."
+            }
+        },
+        .Refresh => {
+            s.status = "Connecting..."
+            match local_health() {
+                .Some(health) => {
+                    s.status = "Connected"
+                    s.indexed_files = health.indexed_files
+                    s.error = ""
+                    if s.query.is_empty() {
+                        match local_list(s.current_path.clone()) {
+                            .Some(listing) => s.entries = move listing.entries,
+                            .None => (),
+                        }
+                    } else {
+                        match local_search(s.query.clone()) {
+                            .Some(response) => s.results = move response.results,
+                            .None => (),
+                        }
+                    }
+                },
+                .None => {
+                    s.status = "Offline"
+                    s.error = "Explorer Shell is not running. Start the shell service and refresh."
+                },
+            }
+        },
+        .Search => {
+            if s.query.is_empty() {
+                match local_list(s.current_path.clone()) {
+                    .Some(listing) => {
+                        s.entries = move listing.entries
+                        s.error = match move listing.error { .Some(error) => error, .None => "" }
+                        s.status = "Connected"
+                    },
+                    .None => {
+                        s.status = "Offline"
+                        s.error = "Could not reach Explorer Shell at 127.0.0.1:47831."
+                    },
+                }
+            } else {
+                s.status = "Searching..."
+                match local_search(s.query.clone()) {
+                    .Some(response) => {
+                        s.results = move response.results
+                        s.indexed_files = response.indexed_files
+                        s.error = match move response.error { .Some(error) => error, .None => "" }
+                        s.status = "Connected"
+                    },
+                    .None => {
+                        s.status = "Offline"
+                        s.error = "Could not reach Explorer Shell at 127.0.0.1:47831."
+                    },
+                }
+            }
+        },
+        .IndexRoot => {
+            if s.current_path.is_empty() {
+                s.error = "Enter an absolute folder path first."
+            } else {
+                s.status = "Indexing..."
+                match local_index(s.current_path.clone()) {
+                    .Some(summary) => {
+                        s.status = "Indexed ${summary.indexed} entries"
+                        s.error = if summary.errors == 0 { "" } else { "${summary.errors} entries could not be read." }
+                        match local_health() {
+                            .Some(health) => s.indexed_files = health.indexed_files,
+                            .None => (),
+                        }
+                        if s.query.is_empty() {
+                            match local_list(s.current_path.clone()) {
+                                .Some(listing) => s.entries = move listing.entries,
+                                .None => (),
+                            }
+                        } else {
+                            match local_search(s.query.clone()) {
+                                .Some(response) => s.results = move response.results,
+                                .None => (),
+                            }
+                        }
+                    },
+                    .None => {
+                        s.status = "Index failed"
+                        s.error = "Could not index that folder. Check the path and permissions."
+                    },
+                }
+            }
+        },
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let state = State {}
+        let home = std.sys.Env.var("USERPROFILE") ?? "C:\\"
+        state.current_path = home.clone()
+        let initial = local_health()
+        match initial {
+            .Some(health) => {
+                state.status = "Connected"
+                state.indexed_files = health.indexed_files
+            },
+            .None => {
+                state.status = "Offline"
+                state.error = "Explorer Shell is not running. Start the shell service to enable search."
+            },
+        }
+        match local_list(home) {
+            .Some(listing) => {
+                state.entries = move listing.entries
+                if state.status == "Connected" {
+                    state.error = match move listing.error { .Some(error) => error, .None => "" }
+                }
+            },
+            .None => (),
+        }
+        ui.run("Crippled", 1280.0, 820.0, move state, draw, on)
+    }
+}

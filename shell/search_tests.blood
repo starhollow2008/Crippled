@@ -1,0 +1,79 @@
+namespace explorer_shell
+
+test "metadata search ranks exact name, prefix, substring, then path" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        ensure_schema(mut db)?
+        let _ = index_record(mut db, "C:/Apps", "C:/Apps/fluid", "fluid", "", 1, 10, 1)?
+        let _ = index_record(mut db, "C:/Apps", "C:/Apps/fluid-tools.exe", "fluid-tools.exe", "exe", 1, 20, 2)?
+        let _ = index_record(mut db, "C:/Apps", "C:/Apps/my-fluid-tools.exe", "my-fluid-tools.exe", "exe", 1, 30, 3)?
+        let _ = index_record(mut db, "C:/Apps", "C:/Apps/fluid/notes.txt", "notes.txt", "txt", 1, 40, 4)?
+        let response = search_database(mut db, "fluid", 10)?
+        assert response.results.len() == 4
+        assert response.results[0].name == "fluid"
+        assert response.results[1].name == "fluid-tools.exe"
+        assert response.results[2].name == "my-fluid-tools.exe"
+        assert response.results[3].name == "notes.txt"
+    }
+}
+
+test "metadata search supports short queries and pagination" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        ensure_schema(mut db)?
+        let _ = index_record(mut db, "C:/Docs", "C:/Docs/alpha.txt", "alpha.txt", "txt", 1, 10, 1)?
+        let _ = index_record(mut db, "C:/Docs", "C:/Docs/beta.txt", "beta.txt", "txt", 1, 20, 2)?
+        let response = search_database(mut db, "ta", 1)?
+        assert response.results.len() == 1
+        assert response.results[0].name == "beta.txt"
+    }
+}
+
+test "metadata search returns no results for unrelated queries" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        ensure_schema(mut db)?
+        let _ = index_record(mut db, "C:/Docs", "C:/Docs/notes.txt", "notes.txt", "txt", 1, 10, 1)?
+        let response = search_database(mut db, "minecraft", 10)?
+        assert response.results.is_empty()
+    }
+}
+
+test "re-indexing a path updates its metadata instead of duplicating it" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        ensure_schema(mut db)?
+        let first = index_record(mut db, "C:/Docs", "C:/Docs/notes.txt", "notes.txt", "txt", 1, 10, 1)?
+        let second = index_record(mut db, "C:/Docs", "C:/Docs/notes.txt", "notes.txt", "txt", 1, 99, 2)?
+        assert first == second
+        let response = search_database(mut db, "notes", 10)?
+        assert response.results.len() == 1
+        assert response.results[0].size == 99
+    }
+}
+
+test "root scan indexes nested and hidden files without entering git internals" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/index")?
+        std.sys.Fs.create_dir("/index/sub")?
+        std.sys.Fs.create_dir("/index/.git")?
+        std.sys.write_text("/index/alpha.txt", "alpha content")?
+        std.sys.write_text("/index/sub/beta.txt", "beta content")?
+        std.sys.write_text("/index/.hidden.txt", "hidden content")?
+        std.sys.write_text("/index/.git/secret.txt", "git internals")?
+        assert std.sys.Fs.list("/index")?.len() == 4
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        ensure_schema(mut db)?
+        let summary = scan_root(mut db, "/index")?
+        assert summary.errors == 0
+        assert summary.indexed >= 3
+        assert search_database(mut db, "beta", 10)?.results.len() == 1
+        assert search_database(mut db, "hidden", 10)?.results.len() == 1
+        assert search_database(mut db, "secret", 10)?.results.is_empty()
+    }
+}
