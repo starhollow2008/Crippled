@@ -10,6 +10,7 @@ A Windows 10-inspired file explorer and local knowledge engine, written in Blood
 - `shell/` — independent loopback HTTP service, SQLite metadata index, directory listing, indexing, and filename/path search.
 - `desktop/` — native Blood UI for browsing, navigation, indexing, and search.
 - `docs/explorer-ui.md` — Windows 10-style UI architecture and standard Explorer feature inventory.
+- `docs/branding.md` — brand colors, logo assets, usage guidance, and packaging notes.
 - `docs/behavior.md` — target behavior and current implementation gaps.
 - `docs/architecture.md` — process boundaries and ownership.
 - `docs/roadmap.md` — planned milestones.
@@ -25,6 +26,7 @@ Install Blood 0.0.26 for Windows x64, then run:
 ```
 
 The build script runs package lock/fetch, checks, tests, and builds both executables into `dist/`.
+It also copies the brand assets into `dist/branding/` for use alongside the executables.
 
 If Blood is not on `PATH`, the script checks `%LOCALAPPDATA%\Programs\Blood\bin`. If `C:\Users\<you>\tools\blood-source` exists, it uses that local clone as `BLOOD_PKG_OFFICIAL_REPO`; otherwise Blood uses its configured package source.
 
@@ -58,3 +60,7 @@ Stop only Crippled's running processes with:
 - The shell is loopback-only, but API authentication and per-agent permission scopes are not implemented. Do not expose or forward its port.
 
 See `docs/roadmap.md` for the implementation milestones. The UI target is the familiar Windows 10 Explorer layout, not the Windows 11 command-bar design.
+
+## Branding
+
+The Crippled wordmark, mark, and application icon are documented in [`docs/branding.md`](docs/branding.md).

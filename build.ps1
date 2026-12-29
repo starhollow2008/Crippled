@@ -43,4 +43,13 @@ Write-Host 'Building desktop UI...'
 blood build explorer_desktop.main -o dist\crippled-desktop.exe
 if ($LASTEXITCODE -ne 0) { throw "Desktop build failed with exit code $LASTEXITCODE" }
 
-Write-Host 'Build complete. Run .\run.ps1 to launch Crippled.'
+Write-Host 'Packaging brand assets...'
+$brandingSource = Join-Path $PSScriptRoot 'assets\branding'
+$brandingOutput = Join-Path $PSScriptRoot 'dist\branding'
+if (-not (Test-Path -LiteralPath $brandingSource -PathType Container)) {
+    throw "Brand assets were not found: $brandingSource"
+}
+New-Item -ItemType Directory -Force -Path $brandingOutput | Out-Null
+Get-ChildItem -LiteralPath $brandingSource -File | Copy-Item -Destination $brandingOutput -Force
+
+Write-Host 'Build complete. Executables and branding assets are in dist\. Run .\run.ps1 to launch Crippled.'
