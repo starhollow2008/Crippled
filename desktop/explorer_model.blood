@@ -25,6 +25,50 @@ pub struct ExplorerTab {
     pub label: str,
 }
 
+/// Returns a user-facing tab label from the final path component.
+pub fn tab_label(path: str) -> str {
+    let trimmed = path.trim()
+    let parts = trimmed.replace("/", "\\").split("\\")
+    let last = parts.get(parts.len() - 1u64) ?? return trimmed
+    if last.is_empty() { trimmed } else { last.clone() }
+}
+
+priv fn entry_extension(name: str) -> str {
+    let parts = name.split(".")
+    if parts.len() < 2 { "" } else { std.text.lower(parts[parts.len() - 1u64]) }
+}
+
+/// Sorts directory entries by the selected Explorer column. Folders remain grouped first.
+pub fn sort_entries(mut entries: Vec<explorer_core.DirectoryEntry>, key: SortKey, descending: bool) -> Vec<explorer_core.DirectoryEntry> {
+    entries.sort_by(|a, b| -> std.Ordering {
+        let kind_order = if a.kind == b.kind { std.Ordering.Equal }
+            else if a.kind == 2 { std.Ordering.Less }
+            else { std.Ordering.Greater }
+        let order = match key {
+            .Name => std.text.lower(a.name).cmp(std.text.lower(b.name))
+            .Type => entry_extension(a.name).cmp(entry_extension(b.name))
+            .Size => a.size.cmp(b.size)
+            .Modified => a.modified_ns.cmp(b.modified_ns)
+        }
+        kind_order.then(if descending { order.reverse() } else { order })
+    })
+    entries.clone()
+}
+
+/// Sorts filename search results by the selected column.
+pub fn sort_results(mut results: Vec<explorer_core.SearchHit>, key: SortKey, descending: bool) -> Vec<explorer_core.SearchHit> {
+    results.sort_by(|a, b| -> std.Ordering {
+        let order = match key {
+            .Name => std.text.lower(a.name).cmp(std.text.lower(b.name))
+            .Type => std.text.lower(a.extension).cmp(std.text.lower(b.extension))
+            .Size => a.size.cmp(b.size)
+            .Modified => a.modified_ns.cmp(b.modified_ns)
+        }
+        if descending { order.reverse() } else { order }
+    })
+    results.clone()
+}
+
 /// Pure navigation history; callers update the visible location after each transition.
 pub struct NavigationHistory {
     pub back: Vec<str> = [],
@@ -65,4 +109,24 @@ test "navigation history supports back, forward, and branch replacement" {
     history.visit("C:\\Users\\Star", "C:\\Temp")
     assert history.forward.is_empty()
     assert history.go_back("C:\\Temp") == .Some("C:\\Users\\Star")
+}
+
+test "tab labels use the final path component" {
+    assert tab_label("C:\\Users\\Star") == "Star"
+    assert tab_label("C:/Projects/Crippled") == "Crippled"
+    assert tab_label("C:\\") == "C:\\"
+}
+
+test "directory sorting groups folders and sorts by size in either direction" {
+    let entries: Vec<explorer_core.DirectoryEntry> = []
+    entries.push(explorer_core.DirectoryEntry { name: "z.txt", path: "C:\\z.txt", kind: 1, size: 20, modified_ns: 2, hidden: false })
+    entries.push(explorer_core.DirectoryEntry { name: "Folder", path: "C:\\Folder", kind: 2, size: 0, modified_ns: 1, hidden: false })
+    entries.push(explorer_core.DirectoryEntry { name: "a.txt", path: "C:\\a.txt", kind: 1, size: 10, modified_ns: 3, hidden: false })
+    let ascending = sort_entries(mut entries.clone(), .Size, false)
+    assert ascending[0].name == "Folder"
+    assert ascending[1].name == "a.txt"
+    assert ascending[2].name == "z.txt"
+    let descending = sort_entries(mut entries, .Size, true)
+    assert descending[0].name == "Folder"
+    assert descending[1].name == "z.txt"
 }

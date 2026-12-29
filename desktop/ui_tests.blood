@@ -26,3 +26,40 @@ test "typing a folder path updates current navigation state" {
     }
     assert state.current_path == "C:/Projects"
 }
+
+test "new tab starts at the current folder and becomes active" {
+    let state = State {}
+    state.current_path = "C:/Projects"
+    state.tabs.push(ExplorerTab { id: 1, path: "C:/Projects", label: "Projects" })
+    provide { std.sys.Host } {
+        ui.dispatch_with(mut ui.Scene.open<Msg>(64, 1280.0, 820.0), mut state, .NewTab, draw, on)
+    }
+    assert state.tabs.len() == 2
+    assert state.active_tab == 2
+    assert state.tabs[1].path == "C:/Projects"
+}
+
+test "selecting a sort column changes sort direction on repeated activation" {
+    let state = State {}
+    let scene = ui.Scene.open<Msg>(64, 1280.0, 820.0)
+    provide { std.sys.Host } {
+        ui.dispatch_with(mut scene, mut state, .SetSort(SortKey.Size), draw, on)
+        assert state.sort_key == SortKey.Size
+        assert !state.sort_descending
+        ui.dispatch_with(mut scene, mut state, .SetSort(SortKey.Size), draw, on)
+    }
+    assert state.sort_descending
+}
+
+test "closing an inactive tab preserves the active tab" {
+    let state = State {}
+    state.current_path = "C:/Projects"
+    state.tabs.push(ExplorerTab { id: 1, path: "C:/Projects", label: "Projects" })
+    state.tabs.push(ExplorerTab { id: 2, path: "C:/Temp", label: "Temp" })
+    provide { std.sys.Host } {
+        ui.dispatch_with(mut ui.Scene.open<Msg>(64, 1280.0, 820.0), mut state, .CloseTab(2), draw, on)
+    }
+    assert state.tabs.len() == 1
+    assert state.active_tab == 1
+    assert state.current_path == "C:/Projects"
+}

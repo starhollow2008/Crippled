@@ -18,6 +18,11 @@ enum Msg {
     Search,
     IndexRoot,
     Refresh,
+    NewTab,
+    SwitchTab(u64),
+    CloseTab(u64),
+    SetSort(SortKey),
+    OpenSelected,
 }
 
 struct State {
@@ -32,6 +37,19 @@ struct State {
     selected_path: str = "",
     show_hidden: bool = false,
     view_mode: ViewMode = ViewMode.Details,
+    tabs: Vec<ExplorerTab> = [],
+    active_tab: u64 = 1,
+    next_tab_id: u64 = 2,
+    sort_key: SortKey = SortKey.Name,
+    sort_descending: bool = false,
+}
+
+priv fn next_tab_id(s: State) -> u64 {
+    if s.tabs.len() < 2 { return s.active_tab }
+    let next_index = for i in 0..s.tabs.len() {
+        if s.tabs[i].id == s.active_tab { break (i + 1u64) % s.tabs.len() }
+    } else { 0u64 }
+    s.tabs[next_index].id
 }
 
 /// The desktop client can resolve only the loopback address. This deliberately
@@ -152,6 +170,11 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     let field_style = v.style(ui.Style { bg: .Some(t.surface), color: .Some(t.text), border_w: 1.0, border: .Some(t.border), radius: 7.0, pad: ui.Insets.xy(10.0, 6.0) })
     let result_card = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(10.0, 5.0), border_w: 1.0, border: .Some(t.border) })
     v.col("app", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: root }) { mut v =>
+        v.key(.Char { ch: 116u32 }, ui.Mods { ctrl: true }, .NewTab)
+        v.key(.Char { ch: 119u32 }, ui.Mods { ctrl: true }, .CloseTab(s.active_tab))
+        v.key(.Tab, ui.Mods { ctrl: true }, .SwitchTab(next_tab_id(s)))
+        v.key(.Backspace, ui.Mods {}, .Up)
+        v.key(.Enter, ui.Mods {}, .OpenSelected)
         v.row("window-heading", ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0 }) { mut v =>
             v.text("brand", "Crippled", brand)
             v.text("subtitle", "File Explorer", muted)
@@ -162,6 +185,15 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             explorer_button(mut v, "tab-files", "File", .Refresh)
             explorer_button(mut v, "tab-home", "Home", .Home)
             explorer_button(mut v, "tab-view", "View", .ToggleHidden)
+            for i in 0..s.tabs.len() {
+                v.row_ix(i, ui.Box { h: .Fixed(26.0), gap: 2.0, align: .Center }) { mut v =>
+                    explorer_button(mut v, "select-tab", if s.tabs[i].id == s.active_tab { "[${s.tabs[i].label}]" } else { s.tabs[i].label }, .SwitchTab(s.tabs[i].id))
+                    if s.tabs.len() > 1 {
+                        explorer_button(mut v, "close-tab", "×", .CloseTab(s.tabs[i].id))
+                    }
+                }
+            }
+            explorer_button(mut v, "new-tab", "+", .NewTab)
             v.space()
             explorer_button(mut v, "tab-knowledge", "Knowledge", .Refresh)
         }
@@ -212,6 +244,10 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 explorer_button(mut v, "view-list", "List", .SetView(ViewMode.List))
                 explorer_button(mut v, "view-tiles", "Tiles", .SetView(ViewMode.Tiles))
                 explorer_button(mut v, "view-icons", "Icons", .SetView(ViewMode.LargeIcons))
+                explorer_button(mut v, "sort-name", "Name", .SetSort(SortKey.Name))
+                explorer_button(mut v, "sort-type", "Type", .SetSort(SortKey.Type))
+                explorer_button(mut v, "sort-size", "Size", .SetSort(SortKey.Size))
+                explorer_button(mut v, "sort-modified", "Date", .SetSort(SortKey.Modified))
                 explorer_button(mut v, "show-hidden", if s.show_hidden { "Hide hidden" } else { "Show hidden" }, .ToggleHidden)
                 v.text("results-count", if s.query.is_empty() { "${s.entries.len()} items" } else { "${s.results.len()} matches" }, muted)
             }
@@ -223,25 +259,44 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                             v.text("empty-detail", "Enter a folder path above and press Go.", muted)
                         }
                     } else {
-                        for i in 0..s.entries.len() {
-                            if s.show_hidden || !s.entries[i].hidden {
-                            v.row_ix(i, ui.Box { h: .Fixed(42.0), gap: 12.0, style: result_card, align: .Center }) { mut v =>
-                                v.on_click(.Select(s.entries[i].path.clone()))
-                                v.col("details", ui.Box { gap: 3.0 }) { mut v =>
-                                    if s.entries[i].kind == 2 {
-                                        explorer_button(mut v, "folder", s.entries[i].name, .Navigate(s.entries[i].path.clone()))
+                        let sorted = sort_entries(mut s.entries.clone(), s.sort_key, s.sort_descending)
+                        for i in 0..sorted.len() {
+                            if s.show_hidden || !sorted[i].hidden {
+                                let row_height = match s.view_mode { .Details => 34.0, .List => 28.0, .Tiles => 72.0, .LargeIcons => 112.0 }
+                                v.row_ix(i, ui.Box { h: .Fixed(row_height), gap: 12.0, style: result_card, align: .Center }) { mut v =>
+                                    v.on_click(.Select(sorted[i].path.clone()))
+                                    if s.view_mode == ViewMode.LargeIcons {
+                                        v.col("icon-item", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                                            v.text("file-icon", if sorted[i].kind == 2 { "📁" } else { "📄" }, title)
+                                            v.text("name", sorted[i].name, heading)
+                                        }
+                                    } else if s.view_mode == ViewMode.List {
+                                        v.text("list-name", sorted[i].name, heading)
+                                        v.space()
+                                        v.text("kind", if sorted[i].kind == 2 { "Folder" } else { "File" }, muted)
+                                    } else if s.view_mode == ViewMode.Tiles {
+                                        v.col("tile", ui.Box { gap: 5.0 }) { mut v =>
+                                            v.text("tile-name", sorted[i].name, heading)
+                                            v.text("tile-path", sorted[i].path, muted)
+                                            v.text("tile-meta", "${sorted[i].size} B  ·  ${if sorted[i].kind == 2 { "Folder" } else { "File" }}", muted)
+                                        }
                                     } else {
-                                    v.text("name", s.entries[i].name, heading)
+                                        v.col("details", ui.Box { gap: 3.0 }) { mut v =>
+                                            v.text("name", sorted[i].name, heading)
+                                            v.text("path", sorted[i].path, muted)
+                                        }
+                                        v.space()
+                                        v.text("kind", if sorted[i].kind == 2 { "Folder" } else { "File" }, muted)
+                                        v.text("size", "${sorted[i].size} B", muted)
                                     }
-                                    v.text("path", s.entries[i].path, muted)
+                                    if s.view_mode != ViewMode.LargeIcons {
+                                        if sorted[i].kind == 2 {
+                                            explorer_button(mut v, "folder-open", "Open", .Navigate(sorted[i].path.clone()))
+                                        } else {
+                                            explorer_button(mut v, "open", "Open", .OpenFile(sorted[i].path.clone()))
+                                        }
+                                    }
                                 }
-                                v.space()
-                                v.text("kind", if s.entries[i].kind == 2 { "Folder" } else { "File" }, muted)
-                                v.text("size", "${s.entries[i].size} B", muted)
-                                if s.entries[i].kind != 2 {
-                                    explorer_button(mut v, "open", "Open", .OpenFile(s.entries[i].path.clone()))
-                                }
-                            }
                             }
                         }
                     }
@@ -252,16 +307,17 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                             v.text("empty-detail", "Try another filename, folder, or partial phrase.", muted)
                         }
                     } else {
-                        for i in 0..s.results.len() {
-                            v.row_ix(i, ui.Box { h: .Fixed(42.0), gap: 12.0, style: result_card, align: .Center }) { mut v =>
-                                v.on_click(.Select(s.results[i].path.clone()))
+                        let sorted = sort_results(mut s.results.clone(), s.sort_key, s.sort_descending)
+                        for i in 0..sorted.len() {
+                            v.row_ix(i, ui.Box { h: .Fixed(if s.view_mode == ViewMode.Tiles { 68.0 } else { 42.0 }), gap: 12.0, style: result_card, align: .Center }) { mut v =>
+                                v.on_click(.Select(sorted[i].path.clone()))
                                 v.col("details", ui.Box { gap: 3.0 }) { mut v =>
-                                    v.text("name", s.results[i].name, heading)
-                                    v.text("path", s.results[i].path, muted)
+                                    v.text("name", sorted[i].name, heading)
+                                    v.text("path", sorted[i].path, muted)
                                 }
                                 v.space()
-                                v.text("size", "${s.results[i].size} B", muted)
-                                explorer_button(mut v, "open", "Open", .OpenFile(s.results[i].path.clone()))
+                                v.text("size", "${sorted[i].size} B", muted)
+                                explorer_button(mut v, "open", "Open", .OpenFile(sorted[i].path.clone()))
                             }
                         }
                     }
@@ -283,11 +339,89 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .PathChanged(path) => s.current_path = move path,
         .Select(path) => s.selected_path = move path,
         .SetView(mode) => s.view_mode = mode,
+        .SetSort(key) => {
+            if s.sort_key == key { s.sort_descending = !s.sort_descending }
+            else { s.sort_key = key; s.sort_descending = false }
+        },
         .ToggleHidden => s.show_hidden = !s.show_hidden,
+        .NewTab => {
+            let id = s.next_tab_id
+            s.next_tab_id += 1
+            let path = s.current_path.clone()
+            s.tabs.push(ExplorerTab { id, path: path.clone(), label: tab_label(path.clone()) })
+            s.active_tab = id
+            s.selected_path = ""
+        },
+        .SwitchTab(id) => {
+            if id != s.active_tab {
+                for i in 0..s.tabs.len() {
+                    if s.tabs[i].id == s.active_tab {
+                        s.tabs[i].path = s.current_path.clone()
+                        s.tabs[i].label = tab_label(s.current_path.clone())
+                    }
+                }
+                for i in 0..s.tabs.len() {
+                    if s.tabs[i].id == id {
+                        s.active_tab = id
+                        s.current_path = s.tabs[i].path.clone()
+                        s.query = ""
+                        s.selected_path = ""
+                        s.history = NavigationHistory {}
+                        match local_list(s.current_path.clone()) {
+                            .Some(listing) => { s.entries = move listing.entries; s.error = ""; s.status = "Connected" },
+                            .None => { s.status = "Offline"; s.error = "Could not reach Explorer Shell." },
+                        }
+                    }
+                }
+            }
+        },
+        .CloseTab(id) => {
+            if s.tabs.len() > 1 {
+                for i in 0..s.tabs.len() {
+                    if s.tabs[i].id == id {
+                        try { let _ = s.tabs.remove(i)? } catch { NotFound {} => s.error = "The tab is no longer available." }
+                        break
+                    }
+                }
+                if s.active_tab == id {
+                    s.active_tab = s.tabs[0].id
+                    s.current_path = s.tabs[0].path.clone()
+                    s.query = ""
+                    s.selected_path = ""
+                    s.history = NavigationHistory {}
+                    match local_list(s.current_path.clone()) {
+                        .Some(listing) => s.entries = move listing.entries,
+                        .None => (),
+                    }
+                }
+            }
+        },
+        .OpenSelected => {
+            if !s.selected_path.is_empty() {
+                let selected = s.selected_path.clone()
+                let is_folder = for i in 0..s.entries.len() {
+                    if s.entries[i].path == selected { break s.entries[i].kind == 2 }
+                } else { false }
+                if is_folder {
+                    s.history.visit(s.current_path.clone(), selected.clone())
+                    s.current_path = selected
+                    s.query = ""
+                    match local_list(s.current_path.clone()) {
+                        .Some(listing) => s.entries = move listing.entries,
+                        .None => (),
+                    }
+                } else if open_file(selected) {
+                    s.error = ""
+                } else {
+                    s.error = "Windows could not open that file."
+                }
+            }
+        },
         .Home => {
             let home = std.sys.Env.var("USERPROFILE") ?? "C:\\"
             s.history.visit(s.current_path.clone(), home.clone())
             s.current_path = home
+            for i in 0..s.tabs.len() { if s.tabs[i].id == s.active_tab { s.tabs[i].path = s.current_path.clone(); s.tabs[i].label = tab_label(s.current_path.clone()) } }
             s.query = ""
             match local_list(s.current_path.clone()) {
                 .Some(listing) => s.entries = move listing.entries,
@@ -297,6 +431,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .Back => {
             if s.history.go_back(s.current_path.clone()) is .Some(path) {
                 s.current_path = move path
+                for i in 0..s.tabs.len() { if s.tabs[i].id == s.active_tab { s.tabs[i].path = s.current_path.clone(); s.tabs[i].label = tab_label(s.current_path.clone()) } }
                 s.query = ""
                 match local_list(s.current_path.clone()) {
                     .Some(listing) => s.entries = move listing.entries,
@@ -307,6 +442,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .Forward => {
             if s.history.go_forward(s.current_path.clone()) is .Some(path) {
                 s.current_path = move path
+                for i in 0..s.tabs.len() { if s.tabs[i].id == s.active_tab { s.tabs[i].path = s.current_path.clone(); s.tabs[i].label = tab_label(s.current_path.clone()) } }
                 s.query = ""
                 match local_list(s.current_path.clone()) {
                     .Some(listing) => s.entries = move listing.entries,
@@ -317,6 +453,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .Navigate(path) => {
             s.history.visit(s.current_path.clone(), path.clone())
             s.current_path = move path
+            for i in 0..s.tabs.len() { if s.tabs[i].id == s.active_tab { s.tabs[i].path = s.current_path.clone(); s.tabs[i].label = tab_label(s.current_path.clone()) } }
             s.query = ""
             s.status = "Loading folder..."
             match local_list(s.current_path.clone()) {
@@ -354,6 +491,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             let parent = parent_path(s.current_path.clone())
             if parent != s.current_path {
                 s.current_path = move parent
+                for i in 0..s.tabs.len() { if s.tabs[i].id == s.active_tab { s.tabs[i].path = s.current_path.clone(); s.tabs[i].label = tab_label(s.current_path.clone()) } }
                 s.query = ""
                 match local_list(s.current_path.clone()) {
                     .Some(listing) => {
@@ -470,6 +608,7 @@ pub fn main() -> u8 {
         let state = State {}
         let home = std.sys.Env.var("USERPROFILE") ?? "C:\\"
         state.current_path = home.clone()
+        state.tabs.push(ExplorerTab { id: 1, path: home.clone(), label: tab_label(home.clone()) })
         let initial = local_health()
         match initial {
             .Some(health) => {
