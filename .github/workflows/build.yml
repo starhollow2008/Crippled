@@ -1,0 +1,170 @@
+name: Build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.26"
+  WGPU_VERSION: "v29.0.1.1"
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-2025
+            asset: blood-0.0.26-windows-x86_64.zip
+            exe: .exe
+          - name: linux
+            os: ubuntu-24.04
+            asset: blood-0.0.26-linux-x86_64.tar.gz
+            exe: ""
+          - name: macos
+            os: macos-15
+            asset: blood-0.0.26-macos-arm64.tar.gz
+            exe: ""
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Choose cache folders
+        run: |
+          echo "TOOLS=$HOME/crippled-tools" >> "$GITHUB_ENV"
+          echo "BLOOD_PKG_CACHE=$HOME/crippled-pkgs" >> "$GITHUB_ENV"
+
+      - name: Cache toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/crippled-tools
+          key: tools-${{ matrix.name }}-${{ env.BLOOD_VERSION }}-${{ env.WGPU_VERSION }}
+
+      - name: Cache Blood packages
+        uses: actions/cache@v4
+        with:
+          path: ~/crippled-pkgs
+          key: pkgs-${{ matrix.name }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+
+      - name: Install Blood
+        run: |
+          set -euo pipefail
+          mkdir -p "$TOOLS/blood"
+          if [ -z "$(find "$TOOLS/blood" -name 'blood${{ matrix.exe }}' -type f)" ]; then
+            base="https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION"
+            cd "$RUNNER_TEMP"
+            curl -fsSLO "$base/${{ matrix.asset }}"
+            curl -fsSLO "$base/SHA256SUMS.txt"
+            grep "${{ matrix.asset }}" SHA256SUMS.txt > want.txt
+            if command -v sha256sum >/dev/null; then sha256sum -c want.txt; else shasum -a 256 -c want.txt; fi
+            case "${{ matrix.asset }}" in
+              *.zip) 7z x -y "-o$TOOLS/blood" "${{ matrix.asset }}" >/dev/null ;;
+              *) tar -xzf "${{ matrix.asset }}" -C "$TOOLS/blood" ;;
+            esac
+          fi
+          bin="$(dirname "$(find "$TOOLS/blood" -name 'blood${{ matrix.exe }}' -type f | head -n1)")"
+          if [ "$RUNNER_OS" = Windows ]; then bin="$(cygpath -w "$bin")"; fi
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Install Linux packages
+        if: matrix.name == 'linux'
+        run: |
+          set -euo pipefail
+          # Only fetch what the runner image does not already have.
+          want="clang-19 lld-19 mesa-vulkan-drivers libwayland-dev wayland-protocols libxkbcommon-dev
+            libxkbcommon-x11-dev libx11-dev libxcb1-dev libx11-xcb-dev libfreetype-dev libharfbuzz-dev
+            libfontconfig-dev fonts-dejavu-core xvfb imagemagick"
+          missing=""
+          for p in $want; do dpkg -s "$p" >/dev/null 2>&1 || missing="$missing $p"; done
+          if [ -n "$missing" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -yqq --no-install-recommends $missing
+          fi
+          if [ ! -f "$TOOLS/wgpu/lib/libwgpu_native.so" ]; then
+            curl -fsSL -o "$RUNNER_TEMP/wgpu.zip" \
+              "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_VERSION/wgpu-linux-x86_64-release.zip"
+            echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  $RUNNER_TEMP/wgpu.zip" | sha256sum -c
+            unzip -oq "$RUNNER_TEMP/wgpu.zip" -d "$TOOLS/wgpu"
+          fi
+          sudo mkdir -p /usr/include/webgpu
+          sudo cp "$TOOLS"/wgpu/include/webgpu/*.h /usr/include/webgpu/
+          sudo cp "$TOOLS"/wgpu/lib/libwgpu_native.so /usr/lib/
+          sudo ldconfig
+          echo "BLOOD_CC=$(command -v clang-19)" >> "$GITHUB_ENV"
+
+      - name: Fetch packages
+        run: blood pkg fetch
+
+      - name: Check
+        run: blood check
+
+      - name: Test
+        run: blood test
+
+      - name: Build
+        run: |
+          mkdir -p dist/branding
+          blood build explorer_shell.main -o dist/crippled-shell${{ matrix.exe }}
+          blood build explorer_desktop.main -o dist/crippled-desktop${{ matrix.exe }}
+          cp assets/branding/* dist/branding/
+
+      - name: Screenshot (Linux)
+        if: matrix.name == 'linux'
+        continue-on-error: true
+        run: |
+          export DISPLAY=:99 HOME_DEMO="$RUNNER_TEMP/demo"
+          mkdir -p "$HOME_DEMO/Documents" "$HOME_DEMO/Pictures"
+          cp assets/branding/icon.png "$HOME_DEMO/logo.png"
+          Xvfb :99 -screen 0 1280x800x24 & x=$!
+          sleep 2
+          USERPROFILE="$HOME_DEMO" dist/crippled-desktop & app=$!
+          sleep 8
+          import -window root dist/screenshot.png
+          kill -0 $app
+          kill $app $x
+
+      - name: Screenshot (macOS)
+        if: matrix.name == 'macos'
+        continue-on-error: true
+        run: |
+          USERPROFILE="$GITHUB_WORKSPACE" dist/crippled-desktop & app=$!
+          sleep 10
+          screencapture -x dist/screenshot.png
+          kill -0 $app
+          kill $app
+
+      - name: Screenshot (Windows)
+        if: matrix.name == 'windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $app = Start-Process -FilePath dist\crippled-desktop.exe -PassThru
+          Start-Sleep -Seconds 10
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $image = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+          [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+          $image.Save("$PWD\dist\screenshot.png")
+          if ($app.HasExited) { throw "The app exited with code $($app.ExitCode)" }
+          Stop-Process -Id $app.Id
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: crippled-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: ignore
