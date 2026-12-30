@@ -1,5 +1,7 @@
 # Roadmap
 
+Desktop app plans are in [desktop-roadmap.md](desktop-roadmap.md).
+
 ## 0.1 — Metadata explorer prototype
 
 **Implemented**

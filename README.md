@@ -14,6 +14,7 @@ A Windows 11-inspired file explorer and local knowledge engine, written in Blood
 - `docs/behavior.md` — target behavior and current implementation gaps.
 - `docs/architecture.md` — process boundaries and ownership.
 - `docs/roadmap.md` — planned milestones.
+- `docs/desktop-roadmap.md` — desktop app plan.
 
 The shell listens on `127.0.0.1:47831`. Its SQLite database is stored at `%LOCALAPPDATA%\Crippled\index.db`.
 
