@@ -1,0 +1,135 @@
+namespace explorer_desktop
+
+const SHELL_BASE: str = "http://127.0.0.1:47831"
+
+/// The desktop client can resolve only the loopback address. This deliberately
+/// prevents the file-explorer UI's local API client from becoming a general proxy.
+layer LocalShellLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "127.0.0.1" || host == "localhost" {
+            ["127.0.0.1"]
+        } else {
+            fail http.FetchError.NoAddress { host: host.clone() }
+        }
+    }
+}
+
+priv fn fetch_health() -> Option<explorer_core.HealthResponse> needs { http.Call, http.Client } {
+    let response = http.Client.execute(http.ClientRequest.get("${SHELL_BASE}${explorer_core.API_PREFIX}/health")) catch { _ => return .None }
+    if response.status != 200u16 { return .None }
+    let body = std.text.from_utf8(response.body) catch { _ => return .None }
+    let decoded = std.json.decode<explorer_core.HealthResponse>(body) catch { _ => return .None }
+    .Some(decoded)
+}
+
+priv fn fetch_search(query: str) -> Option<explorer_core.SearchResponse> needs { http.Call, http.Client } {
+    let url = std.text.with_capacity(128u64 + query.len())
+    url.push("${SHELL_BASE}${explorer_core.API_PREFIX}/search?q=")
+    std.url.encode_component(mut url, query)
+    url.push("&limit=100")
+    let response = http.Client.execute(http.ClientRequest.get(url)) catch { _ => return .None }
+    if response.status != 200u16 { return .None }
+    let body = std.text.from_utf8(response.body) catch { _ => return .None }
+    let decoded = std.json.decode<explorer_core.SearchResponse>(body) catch { _ => return .None }
+    .Some(decoded)
+}
+
+priv fn fetch_index(root: str) -> Option<explorer_core.IndexSummary> needs { http.Call, http.Client } {
+    let url = "${SHELL_BASE}${explorer_core.API_PREFIX}/index"
+    let request = http.ClientRequest.post(url).with_json(explorer_core.RootRequest { path: root.clone() })
+    let response = http.Client.execute(request) catch { _ => return .None }
+    if response.status != 202u16 { return .None }
+    let body = std.text.from_utf8(response.body) catch { _ => return .None }
+    let decoded = std.json.decode<explorer_core.IndexSummary>(body) catch { _ => return .None }
+    .Some(decoded)
+}
+
+priv fn local_health() -> Option<explorer_core.HealthResponse> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    provide {
+        LocalShellLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        http.Call.FromClient,
+    } {
+        fetch_health()
+    }
+}
+
+priv fn local_search(query: str) -> Option<explorer_core.SearchResponse> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    provide {
+        LocalShellLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        http.Call.FromClient,
+    } {
+        fetch_search(query)
+    }
+}
+
+priv fn local_index(root: str) -> Option<explorer_core.IndexSummary> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    provide {
+        LocalShellLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        http.Call.FromClient,
+    } {
+        fetch_index(root)
+    }
+}
+
+priv fn decode_quick_access(json: str) -> Option<Vec<str>> {
+    let paths = std.json.decode<Vec<str>>(json) catch { std.json.Bad { .. } => return .None }
+    if paths.len() != 6 { return .None }
+    .Some(paths)
+}
+
+priv fn resolve_quick_access() -> Option<Vec<str>> needs { std.sys.Process } {
+    let script = r#"
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CrippledKnownFolders {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHGetKnownFolderPath([MarshalAs(UnmanagedType.LPStruct)] Guid id, uint flags, IntPtr token, out IntPtr path);
+    [DllImport("ole32.dll")]
+    private static extern void CoTaskMemFree(IntPtr memory);
+    public static string Get(string id) {
+        IntPtr path = IntPtr.Zero;
+        int hr = SHGetKnownFolderPath(Guid.Parse(id), 0, IntPtr.Zero, out path);
+        if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+        try { return Marshal.PtrToStringUni(path) ?? ""; }
+        finally { if (path != IntPtr.Zero) CoTaskMemFree(path); }
+    }
+}
+'@
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$ids = @('B4BFCC3A-DB2C-424C-B029-7FE99A87C641','FDD39AD0-238F-46AF-ADB4-6C85480369C7','374DE290-123F-4565-9164-39C4925E467B','33E28130-4E1E-4676-835A-98395C3BC3BB','4BD8D571-6D19-48D3-BE97-422220080E43','18989B1D-99B5-455B-841C-AB7C74E4DDFC')
+$paths = @($ids | ForEach-Object { try { [CrippledKnownFolders]::Get($_) } catch { '' } })
+Write-Output (ConvertTo-Json -InputObject $paths -Compress)
+"#
+    let command = std.sys.command("powershell.exe")
+    std.sys.arg(mut command, "-NoProfile")
+    std.sys.arg(mut command, "-NonInteractive")
+    std.sys.arg(mut command, "-Command")
+    std.sys.arg(mut command, script)
+    let output = std.sys.Process.run(command) catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
+    }
+    decode_quick_access(output.stdout)
+}
+
+priv fn path_breadcrumbs(path: str) -> Vec<str> {
+    let parts = path.replace("/", "\\").split("\\")
+    let crumbs: Vec<str> = []
+    let current = ""
+    for i in 0..parts.len() {
+        if parts[i].is_empty() { continue }
+        if current.is_empty() {
+            current = parts[i].clone()
+        } else {
+            current.push("\\")
+            current.push(parts[i])
+        }
+        crumbs.push(current.clone())
+    }
+    crumbs
+}
+

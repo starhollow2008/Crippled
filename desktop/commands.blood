@@ -1,52 +1,57 @@
 namespace explorer_desktop
 
-/// Command identifiers used by the in-app context menu. The command bar dispatches Msg values directly.
-@derive(Copy, Eq)
-pub enum ExplorerCommand {
-    Rename,
-    NewFolder,
-    Copy,
-    Move,
-    Properties,
+priv fn action(id: str, label: str, shortcut: str) -> ui.kit.MenuEntry {
+    .Action { id: id.clone(), label: label.clone(), shortcut: shortcut.clone(), disabled: false, destructive: false }
 }
 
-/// Returns the context-menu model for the current selection size.
-pub fn file_context_menu(selection_count: u64) -> Vec<ui.kit.MenuEntry> {
-    let one = selection_count == 1
-    let many = selection_count > 0
-    let entries: Vec<ui.kit.MenuEntry> = []
-    entries.push(.Action { id: "open", label: "Open", shortcut: "Enter", disabled: !one, destructive: false })
-    entries.push(.Separator)
-    entries.push(.Action { id: "rename", label: "Rename", shortcut: "F2", disabled: !one, destructive: false })
-    entries.push(.Action { id: "new-folder", label: "New folder", shortcut: "Ctrl+Shift+N", disabled: false, destructive: false })
-    entries.push(.Separator)
-    entries.push(.Action { id: "copy", label: "Copy to...", shortcut: "", disabled: !many, destructive: false })
-    entries.push(.Action { id: "move", label: "Move to...", shortcut: "", disabled: !many, destructive: false })
-    entries.push(.Separator)
-    entries.push(.Action { id: "properties", label: "Properties", shortcut: "Alt+Enter", disabled: !one, destructive: false })
-    entries
+priv fn action_if(id: str, label: str, shortcut: str, enabled: bool) -> ui.kit.MenuEntry {
+    .Action { id: id.clone(), label: label.clone(), shortcut: shortcut.clone(), disabled: !enabled, destructive: false }
 }
 
-/// Maps menu action identifiers to the shared command enum.
-pub fn command_from_menu_id(id: str) -> Option<ExplorerCommand> {
-    match id {
-        "rename" => .Some(.Rename),
-        "new-folder" => .Some(.NewFolder),
-        "copy" => .Some(.Copy),
-        "move" => .Some(.Move),
-        "properties" => .Some(.Properties),
-        _ => .None,
+/// The context menu for `count` selected items, or for the folder background.
+pub fn menu_entries(count: u64, is_folder: bool, background: bool, is_zip: bool) -> Vec<ui.kit.MenuEntry> {
+    let e: Vec<ui.kit.MenuEntry> = []
+    if background || count == 0u64 {
+        e.push(action("new-folder", "New folder", "Ctrl+Shift+N"))
+        e.push(action("new-file", "New text file", ""))
+        e.push(action("paste", "Paste", "Ctrl+V"))
+        e.push(.Separator)
+        e.push(action("refresh", "Refresh", "F5"))
+        e.push(action("terminal", "Open terminal here", ""))
+        e.push(action("pin", "Pin this folder", ""))
+        return e
     }
+    let one = count == 1u64
+    e.push(action_if("open", "Open", "Enter", one))
+    if one && is_folder {
+        e.push(action("open-tab", "Open in new tab", ""))
+        e.push(action("pin", "Pin to sidebar", ""))
+    } else if one {
+        e.push(action("open-with", "Open with...", ""))
+    }
+    e.push(.Separator)
+    e.push(action("cut", "Cut", "Ctrl+X"))
+    e.push(action("copy", "Copy", "Ctrl+C"))
+    if one && is_folder { e.push(action("paste-into", "Paste into folder", "")) }
+    e.push(action("copy-path", "Copy as path", "Ctrl+Shift+C"))
+    e.push(.Separator)
+    e.push(action_if("rename", "Rename", "F2", one))
+    e.push(.Action { id: "delete", label: "Delete", shortcut: "Del", disabled: false, destructive: true })
+    e.push(action("zip", "Compress to ZIP", ""))
+    if one && !is_folder && is_zip { e.push(action("unzip", "Extract ZIP here", "")) }
+    e.push(.Separator)
+    e.push(action_if("properties", "Properties", "Alt+Enter", one))
+    e
 }
 
-/// Menu item index to command mapping. Separators and Open are intentionally not commands here.
-pub fn command_from_menu_index(index: u64) -> Option<ExplorerCommand> {
-    match index {
-        2 => .Some(.Rename),
-        3 => .Some(.NewFolder),
-        5 => .Some(.Copy),
-        6 => .Some(.Move),
-        8 => .Some(.Properties),
-        _ => .None,
+/// The action id of each entry, empty for separators, indexed like the menu.
+pub fn menu_ids(entries: Vec<ui.kit.MenuEntry>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for entry in entries {
+        match entry {
+            .Action { id, .. } => ids.push(id.clone()),
+            _ => ids.push(""),
+        }
     }
+    ids
 }

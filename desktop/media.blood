@@ -1,0 +1,48 @@
+namespace explorer_desktop
+
+/// A decoded picture uploaded to the window. `id` is none when decoding failed,
+/// so the same broken file is not decoded again.
+pub struct Picture {
+    pub path: str,
+    pub modified_ns: i64,
+    pub id: ui.ImageId,
+    pub w: u32,
+    pub h: u32,
+}
+
+const MAX_IMAGE_BYTES: u64 = 40u64 * 1024u64 * 1024u64
+
+/// Decodes `path`, shrinks it to fit `edge` pixels and uploads it.
+pub fn load_picture(host: u64, path: str, modified_ns: i64, size: u64, edge: u32) -> Picture needs { std.sys.Fs, ui.WindowHost } {
+    let none = Picture { path: path.clone(), modified_ns, id: ui.ImageId.none(), w: 0u32, h: 0u32 }
+    if host == 0u64 || size > MAX_IMAGE_BYTES { return none }
+    let bytes = std.sys.Fs.read(path) catch { _ => return none }
+    let full = image.decode(bytes.view_of(), image.Caps { max_pixels: 50_000_000u64 }) catch { _ => return none }
+    if full.w == 0u32 || full.h == 0u32 { return none }
+    let (w, h) = fit_size(full.w, full.h, edge)
+    let small = if w == full.w && h == full.h { full } else {
+        image.resize(full, w, h) catch { _ => return none }
+    }
+    let raw = ui.WindowHost.image(host, 0u64, small.pixels.view_of(), w.to_u64(), h.to_u64())
+    Picture { path: path.clone(), modified_ns, id: ui.ImageId { raw: raw.to_u32() }, w, h }
+}
+
+pub fn fit_size(w: u32, h: u32, edge: u32) -> (u32, u32) {
+    let longest = if w > h { w } else { h }
+    if longest <= edge { return (w, h) }
+    let nw = (w.to_u64() * edge.to_u64() / longest.to_u64()).to_u32()
+    let nh = (h.to_u64() * edge.to_u64() / longest.to_u64()).to_u32()
+    (if nw == 0u32 { 1u32 } else { nw }, if nh == 0u32 { 1u32 } else { nh })
+}
+
+pub fn release_picture(host: u64, picture: Picture) needs { ui.WindowHost } {
+    if host == 0u64 || picture.id.is_none() { return }
+    let _ = ui.WindowHost.release_image(host, picture.id.raw.to_u64())
+}
+
+/// The first lines of a text file, reading only small files.
+pub fn load_text(path: str, size: u64) -> str needs { std.sys.Fs } {
+    if size > 512u64 * 1024u64 { return "" }
+    let bytes = std.sys.Fs.read(path) catch { _ => return "" }
+    text_preview(bytes.view_of(), 24u64) ?? ""
+}

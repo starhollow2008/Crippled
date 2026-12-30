@@ -1,24 +1,27 @@
 namespace explorer_desktop
 
-test "context menu disables single item commands for empty and multi selection" {
-    let empty = file_context_menu(0)
-    let single = file_context_menu(1)
-    let multiple = file_context_menu(2)
-    assert empty.len() == 9
-    assert single.len() == 9
-    assert multiple.len() == 9
-    assert command_from_menu_index(2) == .Some(.Rename)
-    assert command_from_menu_index(3) == .Some(.NewFolder)
-    assert command_from_menu_index(5) == .Some(.Copy)
-    assert command_from_menu_index(6) == .Some(.Move)
-    assert command_from_menu_index(8) == .Some(.Properties)
-    assert command_from_menu_index(9) == .None
-    assert command_from_menu_index(1) == .None
+test "single item commands are disabled for a multi selection" {
+    let entries = menu_entries(2u64, false, false, false)
+    for entry in entries {
+        match entry {
+            .Action { id, disabled, .. } => {
+                if id == "open" || id == "rename" || id == "properties" { assert disabled }
+                if id == "delete" || id == "cut" || id == "copy" { assert !disabled }
+            },
+            _ => (),
+        }
+    }
 }
 
-test "menu ids resolve to reusable command identifiers" {
-    assert command_from_menu_id("copy") == .Some(.Copy)
-    assert command_from_menu_id("move") == .Some(.Move)
-    assert command_from_menu_id("delete") == .None
-    assert command_from_menu_id("unknown") == .None
+test "folders offer tab, pin and paste actions" {
+    let ids = menu_ids(menu_entries(1u64, true, false, false))
+    assert ids.contains("open-tab")
+    assert ids.contains("pin")
+    assert ids.contains("paste-into")
+    assert !ids.contains("open-with")
+}
+
+test "extract is only offered for a zip file" {
+    assert menu_ids(menu_entries(1u64, false, false, true)).contains("unzip")
+    assert !menu_ids(menu_entries(1u64, false, false, false)).contains("unzip")
 }

@@ -1,0 +1,119 @@
+namespace explorer_desktop
+
+test "PowerShell literals double every quote character" {
+    assert ps_quote("C:\\plain") == "'C:\\plain'"
+    assert ps_quote("C:\\it's") == "'C:\\it''s'"
+    assert ps_quote("a\u{2019}b") == "'a\u{2019}\u{2019}b'"
+}
+
+test "recycle script sends files and folders to the Recycle Bin" {
+    let script = recycle_script(["C:\\a'; Remove-Item C:\\ -Recurse; '.txt"])
+    assert script.contains("SendToRecycleBin")
+    assert script.contains("'C:\\a''; Remove-Item C:\\ -Recurse; ''.txt'")
+}
+
+test "pasted duplicates get Explorer style names" {
+    assert numbered_name("photo.png", 1u64) == "photo - Copy.png"
+    assert numbered_name("photo.png", 2u64) == "photo - Copy (2).png"
+    assert numbered_name("folder", 1u64) == "folder - Copy"
+    assert numbered_name(".gitignore", 1u64) == ".gitignore - Copy"
+}
+
+test "copying into the same folder keeps both files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work") catch { _ => assert false }
+        std.sys.Fs.write("C:/work/a.txt", std.bytes.of_str("data")) catch { _ => assert false }
+        let outcome = paste_paths(["C:/work/a.txt"], "C:/work", false)
+        assert outcome.result.success
+        assert outcome.created == ["C:/work/a - Copy.txt"]
+        assert std.sys.Fs.exists("C:/work/a.txt") catch { _ => false }
+        assert std.sys.Fs.exists("C:/work/a - Copy.txt") catch { _ => false }
+    }
+}
+
+test "cut and paste moves and can be undone" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/from") catch { _ => assert false }
+        std.sys.Fs.make_dir_all("C:/to") catch { _ => assert false }
+        std.sys.Fs.write("C:/from/a.txt", std.bytes.of_str("data")) catch { _ => assert false }
+        let outcome = paste_paths(["C:/from/a.txt"], "C:/to", true)
+        assert outcome.result.success
+        assert outcome.moved.len() == 1
+        assert !(std.sys.Fs.exists("C:/from/a.txt") catch { _ => true })
+        let undone = undo_moves(outcome.moved)
+        assert undone.success
+        assert std.sys.Fs.exists("C:/from/a.txt") catch { _ => false }
+    }
+}
+
+test "a folder cannot be pasted into itself" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/work") catch { _ => assert false }
+        std.sys.Fs.make_dir_all("C:/work/inner") catch { _ => assert false }
+        let outcome = paste_paths(["C:/work"], "C:/work/inner", false)
+        assert !outcome.result.success
+        assert outcome.created.is_empty()
+    }
+}
+
+test "file kinds drive icons and previews" {
+    assert file_category("a.PNG", 1u8) == .Image
+    assert file_category("a.mp4", 1u8) == .Video
+    assert file_category("a.flac", 1u8) == .Audio
+    assert file_category("a.blood", 1u8) == .Code
+    assert file_category("a.zip", 1u8) == .Archive
+    assert file_category("x.png", 2u8) == .Folder
+    assert decodable_image("a.jpg")
+    assert !decodable_image("a.svg")
+}
+
+test "text preview bounds lines and rejects binary data" {
+    assert text_preview(std.bytes.of_str("one\ntwo\nthree"), 2u64) == .Some("one\ntwo")
+    let binary: Vec<u8> = [1u8, 0u8, 2u8]
+    assert text_preview(binary, 5u64) is .None
+}
+
+test "grid columns follow the available width" {
+    assert grid_columns(1000.0, 120.0) == 8u64
+    assert grid_columns(50.0, 120.0) == 1u64
+}
+
+test "arrow keys move by item and by row and stop at the ends" {
+    assert step_index(.Some(0u64), 10u64, 4i64) == .Some(4u64)
+    assert step_index(.Some(9u64), 10u64, 4i64) == .Some(9u64)
+    assert step_index(.Some(1u64), 10u64, -4i64) == .Some(0u64)
+    assert step_index(.None, 10u64, 1i64) == .Some(0u64)
+    assert step_index(.None, 0u64, 1i64) is .None
+}
+
+test "typing filters the current folder by name without the shell" {
+    let state = State {}
+    state.entries.push(explorer_core.DirectoryEntry { name: "Report.txt", path: "C:/Report.txt", kind: 1, size: 1, modified_ns: 1, hidden: false })
+    state.entries.push(explorer_core.DirectoryEntry { name: "photo.png", path: "C:/photo.png", kind: 1, size: 1, modified_ns: 1, hidden: false })
+    state.query = "rep"
+    assert visible_paths(state) == ["C:/Report.txt"]
+}
+
+test "parent of a drive root is This PC" {
+    assert up_target("C:\\") == .Some(THIS_PC)
+    assert up_target(THIS_PC) is .None
+}
+
+test "context menu offers delete, clipboard and background actions" {
+    let item = menu_ids(menu_entries(1u64, false, false, false))
+    assert item.contains("delete")
+    assert item.contains("cut")
+    assert item.contains("copy")
+    assert item.contains("rename")
+    let background = menu_ids(menu_entries(0u64, false, true, false))
+    assert background.contains("paste")
+    assert background.contains("new-folder")
+    assert !background.contains("delete")
+}
+
+test "saving pins creates the settings folder on first use" {
+    provide { std.sys.MemFs } {
+        assert save_pins("C:/appdata/Crippled/pins.txt", ["C:/work", "C:/pictures"])
+        assert std.sys.Fs.exists("C:/appdata/Crippled/pins.txt") catch { _ => false }
+    }
+}

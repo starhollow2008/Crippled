@@ -1,0 +1,115 @@
+namespace explorer_desktop
+
+/// The in-app file clipboard.
+pub struct FileClipboard {
+    pub paths: Vec<str> = [],
+    pub cut: bool = false,
+}
+
+/// One completed move or rename, kept so it can be reversed.
+pub struct MovedPair {
+    pub from: str,
+    pub to: str,
+}
+
+pub struct PasteOutcome {
+    pub result: FileOpResult,
+    pub created: Vec<str> = [],
+    pub moved: Vec<MovedPair> = [],
+}
+
+/// "name - Copy.ext", then "name - Copy (2).ext". A leading dot is not an extension.
+pub fn numbered_name(name: str, n: u64) -> str {
+    let suffix = if n <= 1u64 { " - Copy" } else { " - Copy (${n})" }
+    let parts = name.split(".")
+    if parts.len() < 2u64 || (parts.len() == 2u64 && parts[0].is_empty()) {
+        return "${name}${suffix}"
+    }
+    let ext = parts[parts.len() - 1u64].clone()
+    let stem_len = name.len() - ext.len() - 1u64
+    "${name[0..stem_len]}${suffix}.${ext}"
+}
+
+/// A path in `folder` that does not exist yet, starting from `name`.
+pub fn free_target(folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let candidate = std.path.join(folder, name)
+    let n = 0u64
+    while n < 1000u64 {
+        match path_exists(candidate) {
+            .Some(false) => return .Some(candidate),
+            .Some(true) => (),
+            .None => return .None,
+        }
+        n += 1
+        candidate = std.path.join(folder, numbered_name(name, n))
+    }
+    .None
+}
+
+priv fn move_across(source: str, target: str) -> bool needs { std.sys.Fs } {
+    // A rename is atomic; across drives it fails, so copy first and delete only on success.
+    let renamed = try { std.sys.Fs.rename(source, target)?; true } catch { _ => false }
+    if renamed { return true }
+    if !copy_tree(source, target, 0u64) {
+        let _ = std.sys.Fs.remove_tree(target) catch { _ => () }
+        return false
+    }
+    let _ = std.sys.Fs.remove_tree(source) catch { _ => return false }
+    true
+}
+
+/// Copies or moves `sources` into `folder`. Existing files are never overwritten.
+pub fn paste_paths(sources: [str], folder: str, cut: bool) -> PasteOutcome needs { std.sys.Fs } {
+    let created: Vec<str> = []
+    let moved: Vec<MovedPair> = []
+    let error = ""
+    for source in sources {
+        if !valid_operation_path(source) || !valid_operation_path(folder) {
+            error = "That location does not support pasting."
+            break
+        }
+        let name = tab_label(source)
+        let parent = std.path.parent(source) catch { _ => "" }
+        let same_folder = std.text.lower(normalized(parent)) == std.text.lower(normalized(folder))
+        if cut && same_folder { continue }
+        if !valid_destination(source, folder) {
+            error = "A folder cannot be pasted into itself."
+            break
+        }
+        let .Some(target) = free_target(folder, name) else { error = "Could not choose a destination name."; break }
+        if cut {
+            if !move_across(source, target) { error = "Could not move ${name}."; break }
+            moved.push(MovedPair { from: source.clone(), to: target.clone() })
+        } else {
+            if !copy_tree(source, target, 0u64) {
+                let _ = std.sys.Fs.remove_tree(target) catch { _ => () }
+                error = "Could not copy ${name}."
+                break
+            }
+        }
+        created.push(target)
+    }
+    let count = created.len()
+    let result = if error.is_empty() {
+        succeeded(count, if cut { "Moved ${count} item(s)." } else { "Copied ${count} item(s)." })
+    } else {
+        failed(error)
+    }
+    PasteOutcome { result, created, moved }
+}
+
+/// Reverses moves and renames, newest first, without overwriting anything.
+pub fn undo_moves(pairs: [MovedPair]) -> FileOpResult needs { std.sys.Fs } {
+    let done = 0u64
+    let n = pairs.len()
+    for i in 0..n {
+        let pair = pairs[n - 1u64 - i]
+        match path_exists(pair.from) {
+            .Some(false) => (),
+            _ => return failed("Cannot undo: ${tab_label(pair.from)} already exists."),
+        }
+        if !move_across(pair.to, pair.from) { return failed("Cannot undo: ${tab_label(pair.to)} could not be moved back.") }
+        done += 1
+    }
+    succeeded(done, "Undone.")
+}

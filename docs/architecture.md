@@ -27,9 +27,9 @@ External agents ---------------- MCP / HTTP API --------> Explorer Shell
 
 - `core`: shared request/response types, search normalization and ranking, stable identifiers, and API version contracts. It has no UI, database, network, or model-provider dependency.
 - `shell`: background service, filesystem access, persistence, search/retrieval, agent permissions, MCP, and provider orchestration.
-- `desktop`: native Blood UI. It communicates with the shell through the public API and does not access the database directly.
+- `desktop`: native Blood UI. It uses the public shell API for indexing and search and does not access the database directly.
 
-The desktop UI is split into a pure explorer model and view/command modules. Navigation and file operations are not allowed to own a separate index; they use the shell API for knowledge operations and the same explicit filesystem command layer for ordinary Explorer actions.
+The desktop UI is split into a pure explorer model and view/command modules. It lists folders and runs file operations directly through `std.sys.Fs`; indexing and index search go through the shell API, so the desktop owns no index. Recycle Bin, ZIP and terminal actions run PowerShell (`shell_actions.blood`). Pictures are decoded in-process with the `image` package (`media.blood`).
 
 ## Search planes
 

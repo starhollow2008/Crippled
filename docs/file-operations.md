@@ -11,12 +11,9 @@ and duplicate paths; `clear()`, `len()`, `is_empty()` and `paths()` expose its
 state. `selection_path_text(selection)` returns CRLF-separated paths for a
 platform clipboard adapter, or `None` for an empty selection.
 
-`file_context_menu(selection_count)` returns `Vec<ui.kit.MenuEntry>` with
-selection-sensitive disabled states. Feed it to `ui.kit.menu_with`. Convert an
-activated action using `command_from_menu_id(id)` or
-`command_from_menu_index(index)`, which return `Option<ExplorerCommand>`.
-`ExplorerCommand` covers rename, new folder, copy, move, permanent delete,
-properties and copy path.
+`menu_entries(count, is_folder, background, is_zip)` builds the context menu and
+`menu_ids(entries)` maps an activated index to an action id. Paste and undo live
+in `desktop/file_clipboard.blood`.
 
 ## Operations
 
@@ -53,8 +50,5 @@ preserve source permissions. Permanent deletion calls `std.sys.Fs.remove_tree`;
 it is not a Recycle Bin operation. The UI must label it permanent and ask for
 confirmation before calling the operation.
 
-The desktop package has no standalone clipboard handle. `selection_path_text`
-provides the payload for a window-host clipboard adapter; native clipboard
-write and file-content copy/paste staging are not implemented in this module.
-The operation layer is ready for UI integration; `desktop/main.blood` remains
-the caller that owns selection state, dialogs, confirmation and refresh.
+The file clipboard is in-app only. `paste_paths` never overwrites, and a move
+across drives copies first and removes the source only after the copy succeeds.

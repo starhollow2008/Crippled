@@ -1,0 +1,65 @@
+namespace explorer_desktop
+
+/// Windows integration. Paths are only ever passed to PowerShell as single-quoted
+/// literals, so a file name can never be executed as script.
+pub fn ps_quote(value: str) -> str {
+    let out = value.replace("'", "''")
+        .replace("\u{2018}", "\u{2018}\u{2018}")
+        .replace("\u{2019}", "\u{2019}\u{2019}")
+        .replace("\u{201A}", "\u{201A}\u{201A}")
+        .replace("\u{201B}", "\u{201B}\u{201B}")
+    "'${out}'"
+}
+
+priv fn ps_list(paths: [str]) -> str {
+    let quoted: Vec<str> = []
+    for p in paths { quoted.push(ps_quote(p)) }
+    std.text.join(quoted, ",")
+}
+
+pub fn recycle_script(paths: [str]) -> str {
+    "$$ErrorActionPreference='Stop'; Add-Type -AssemblyName Microsoft.VisualBasic; foreach($$p in @(${ps_list(paths)})){ if(Test-Path -LiteralPath $$p -PathType Container){ [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($$p,'OnlyErrorDialogs','SendToRecycleBin') } else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($$p,'OnlyErrorDialogs','SendToRecycleBin') } }"
+}
+
+pub fn zip_script(paths: [str], target: str) -> str {
+    "$$ErrorActionPreference='Stop'; Compress-Archive -LiteralPath @(${ps_list(paths)}) -DestinationPath ${ps_quote(target)}"
+}
+
+pub fn unzip_script(archive: str, destination: str) -> str {
+    "$$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath ${ps_quote(archive)} -DestinationPath ${ps_quote(destination)}"
+}
+
+pub fn terminal_script(folder: str) -> str {
+    "Start-Process powershell.exe -WorkingDirectory ([WildcardPattern]::Escape(${ps_quote(folder)})) -ArgumentList '-NoExit'"
+}
+
+pub fn run_powershell(script: str) -> bool needs { std.sys.Process } {
+    let command = std.sys.command("powershell.exe")
+    std.sys.arg(mut command, "-NoProfile")
+    std.sys.arg(mut command, "-NonInteractive")
+    std.sys.arg(mut command, "-Command")
+    std.sys.arg(mut command, script)
+    let _ = std.sys.Process.run(command) catch {
+        std.sys.IoError { .. } => return false
+        std.sys.Nonzero { .. } => return false
+    }
+    true
+}
+
+/// explorer.exe and rundll32 report non-zero exit codes even when they succeed,
+/// so only a failure to start the process counts as an error.
+priv fn launch(argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let _ = std.sys.Process.run(std.sys.argv_command(argv)) catch {
+        std.sys.IoError { .. } => return false
+        std.sys.Nonzero { .. } => return true
+    }
+    true
+}
+
+pub fn open_file(path: str) -> bool needs { std.sys.Process } {
+    launch(["explorer.exe", path.clone()])
+}
+
+pub fn open_with(path: str) -> bool needs { std.sys.Process } {
+    launch(["rundll32.exe", "shell32.dll,OpenAs_RunDLL", path.clone()])
+}

@@ -40,11 +40,12 @@ Or double-click `run.bat`. The launcher starts the shell hidden if it is not alr
 
 In the UI:
 
-1. Browse with Back/Forward/Up, clickable breadcrumbs, or Ctrl+L to edit the address; search the current indexed namespace from the search field.
-2. Open and switch folder tabs; double-click files/folders, or use Enter and the right-click/Shift+F10 context menu.
-3. Use Details, List, Tiles, or Icons; cycle sort columns from the command bar. Details uses aligned, single-line metadata columns.
-4. Create folders, rename, copy to, move to, and inspect properties through selection-aware dialogs.
-5. Queue a folder for metadata indexing with **Index folder** and search indexed filenames and paths.
+1. Browse with Back/Forward/Up, breadcrumbs, or Ctrl+L to type a path. This PC lists your drives; pin folders to the sidebar.
+2. Type in the search field to filter the current folder; press Enter to search the index (after **Index**).
+3. Switch between Details, List, Tiles and Icons; turn on the preview pane for pictures and text files.
+4. Select a picture and press Space for the viewer; arrows step through, Escape closes.
+5. Cut, copy, paste, rename and delete (to the Recycle Bin) with the usual Explorer shortcuts; Ctrl+Z undoes moves, renames and new items.
+6. Right-click for Open with, ZIP, terminal and more.
 
 Stop only Crippled's running processes with:
 
@@ -57,7 +58,7 @@ Stop only Crippled's running processes with:
 - Metadata indexing is synchronous and manually triggered. Persisted roots and scan generations are tracked; stale metadata is removed only after a complete, error-free rescan. Live filesystem watchers, background scan execution, cancellation/progress wiring, USN journal tracking, and MFT enumeration are not implemented yet.
 - An FTS5 chunk store and bounded plain-text/Markdown chunking module exist, but content indexing/search are not yet wired into the running shell API or automatic root scans.
 - Embedding generation, vector RAG, reranking, a live MCP server, provider request execution, Windows credential storage, and per-agent permissions are not implemented yet.
-- The UI follows the supplied Windows 11 dark Explorer reference, with tabs, breadcrumbs, Quick Access, Details/List/Tiles/Icons, sorting, multi-selection, right-click/Shift+F10 in-app context menus, safe create/rename/copy/move dialogs, and an optional selected-item metadata pane. Native Shell context menus, media thumbnails, drive enumeration, drag/drop, Recycle Bin, and native file clipboard formats remain pending.
+- No video or audio playback, drag and drop, native Shell context menus, or clipboard sharing with Windows Explorer. File operations show no progress and cannot be cancelled. See `docs/behavior.md`.
 - The native folder picker is deferred: Blood's optional `ui.desktop` package currently trips a native-link safety gate that flags `__asm__` as MSVC x86 inline assembly, even though its checked-in Windows source contains no such instruction. The path field remains the fallback while we isolate the toolchain issue.
 - Metadata updates are transactional, and overlapping scan roots are rejected. The shell is loopback-only, but API authentication and per-agent permission scopes are not implemented. Any local process able to reach the port is currently trusted; do not expose or forward it.
 

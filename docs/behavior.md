@@ -116,15 +116,31 @@ The following target behaviors are not implemented yet and must not be represent
 - BYOK provider profiles, secret storage, agent runtime, MCP, audit logs, and write-operation approvals are not implemented.
 - Search filters and offset-based pagination are not implemented; the current endpoint has a bounded result limit.
 - The address can be edited directly or navigated through clickable breadcrumb segments. A native folder picker is deferred while the optional Blood Windows desktop-dialog package has an upstream x64 C compilation issue.
-- Details, List, Tiles, and Large Icons render distinct folder layouts. Details uses single-line rows and aligned sortable metadata columns with local modified dates and compact sizes. Quick Access resolves Desktop, Documents, Downloads, Pictures, Music, and Videos through Windows Known Folder identifiers, including redirected locations. Tabs retain independent folder paths and Back/Forward history. Multi-selection supports plain click, Ctrl-click, Shift-click, Ctrl+Space, Ctrl+A, and Up/Down keyboard navigation. Right-click and Shift+F10 open an in-app context menu for Open, Rename, New folder, Copy to, Move to, and Properties. Create folder, rename, copy, move, and read-only properties are available through Explorer dialogs. The optional Details pane displays selected-item metadata but not a native thumbnail. Permanent deletion, drag/drop, and native clipboard integration are not implemented.
+- Details, List, Tiles, and Large Icons render distinct layouts; the last three are grids. Tabs keep their own folder and Back/Forward history. The layouts and behavior below replace the earlier Copy to/Move to workflow.
+- Video and audio playback, drag and drop, native Shell context menus, and a file clipboard shared with Windows Explorer are not implemented. Copy, move, ZIP and delete run synchronously without progress or cancel.
+
+### Desktop browsing behavior
+
+- The desktop lists folders itself through the filesystem, so browsing works while the shell service is down. Indexing and index search still need the shell.
+- This PC lists the drive letters that exist. Known folders that Windows cannot resolve are left out. Folders can be pinned to the sidebar; pins are saved to `%LOCALAPPDATA%\Crippled\pins.txt`.
+- Typing in the search field filters the current folder by name; Enter searches the index.
+- Large folders render 500 items at a time.
+- PNG, JPEG, GIF, WebP, BMP, TGA, TIFF, QOI and PPM files get thumbnails and a preview. Space or double-click opens the built-in viewer; arrows step through pictures and Escape closes it. UTF-8 text files get a preview. Other files open in their default application.
+
+### Desktop file commands
+
+- Delete sends items to the Recycle Bin. Shift+Delete asks for confirmation, then deletes permanently.
+- Ctrl+X, Ctrl+C and Ctrl+V move and copy files inside the app. Pasting never overwrites: name clashes become "name - Copy". A folder cannot be pasted into itself.
+- Ctrl+Z reverses moves, renames and newly created items. It does not restore deletions; use the Recycle Bin.
+- Ctrl+Shift+C copies paths as text. The context menu also offers Open with, Open in new tab, Pin, Open terminal here, Compress to ZIP, and Extract ZIP here (for .zip files only).
 
 ### Desktop selection behavior
 
 - The active folder or search result list has a selection containing zero or more stable paths and an anchor path for range selection.
-- A plain item click replaces the selection with that item. Ctrl-click toggles the clicked item while preserving other selected paths; Shift-click replaces the selection with the inclusive range from the anchor. Ctrl+Space toggles the anchor item while preserving other selected paths. Up/Down moves the selection in the sorted visible list; Shift+Up/Down extends the inclusive range from the anchor.
+- A plain item click replaces the selection with that item. Ctrl-click toggles the clicked item while preserving other selected paths; Shift-click replaces the selection with the inclusive range from the anchor. Ctrl+Space toggles the anchor item while preserving other selected paths. Arrow keys move the selection (by row and column in grid views); Up/Down moves the selection in the sorted visible list; Shift+Up/Down extends the inclusive range from the anchor.
 - Ctrl+A selects every currently visible item after hidden-file filtering. The anchor item is used by Open when a command needs one path.
 - Changing folders, tabs, or the result set clears selection so paths from an old listing cannot remain actionable.
 - Editing the address field changes only the pending address. Go visits that path and adds the previous folder to the active tab's history.
 - Each tab owns independent Back/Forward history. Switching tabs saves the outgoing history and restores the incoming history.
 - Quick Access shortcuts navigate to the current user's Desktop, Documents, Downloads, and Pictures Known Folders, including shell redirection. If Windows cannot resolve a folder, that shortcut remains unavailable instead of navigating to a guessed path.
-- Create folder, rename, copy, and move open validation dialogs backed by the desktop file-operation APIs. Failed operations keep the dialog open with an error; successful operations close it and refresh the current listing or search results. Properties is read-only. Permanent deletion is not exposed.
+- Create folder and rename open validation dialogs backed by the desktop file-operation APIs. Failed operations keep the dialog open with an error; successful operations close it and refresh the current listing or search results. Properties is read-only.

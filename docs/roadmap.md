@@ -19,7 +19,8 @@
 - Selection-aware create, rename, copy-to, move-to, properties and open commands.
 - Compact folder tabs, breadcrumb/address/search, contextual command bar, flat navigation, Details/List/Tiles/Icons, multi-selection and sortable columns.
 - In-app right-click/Shift+F10 context menu and keyboard navigation; metadata Details pane.
-- Native Shell context menus, image/video thumbnails, drive enumeration, drag/drop, Recycle Bin and file clipboard formats remain platform-adapter work.
+- [x] Picture thumbnails and viewer, text preview, drive list, Recycle Bin delete, in-app cut/copy/paste and undo, pinned folders.
+- [ ] Native Shell context menus, video thumbnails and playback, drag/drop, system file clipboard, background file operations with progress.
 - Match the supplied Windows 11 command-bar interaction model; do not reintroduce the old File/Home/View ribbon.
 - Use virtual lists for large directories and keep navigation independent of indexing/model state.
 
