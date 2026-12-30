@@ -1,0 +1,96 @@
+﻿namespace explorer_desktop
+
+/// Persistent preferences for the desktop application.
+pub struct Settings {
+    pub appearance_mode: str = "dark",
+    pub accent: str = "blue",
+    pub background: str = "dark",
+    pub foreground: str = "bright",
+    pub contrast: str = "normal",
+    pub view_mode: ViewMode = ViewMode.Details,
+    pub show_hidden: bool = false,
+    pub show_preview: bool = true,
+    pub icon_transparent: bool = true,
+}
+
+/// Location shared by desktop preferences and other per-user app data.
+pub fn settings_path(local_app_data: str) -> str {
+    if local_app_data.is_empty() { return "" }
+    let folder = std.path.join_in(std.path.host_flavor(), local_app_data, "Crippled")
+    std.path.join_in(std.path.host_flavor(), folder, "settings.txt")
+}
+
+/// Icon artwork direction associated with each appearance preset.
+pub fn appearance_icon_variant(mode: str) -> str {
+    match mode { "light" => "dawn", "true_black" => "noon", _ => "dusk" }
+}
+
+/// Packaged PNG artwork selected by appearance mode and transparency preference.
+pub fn icon_preview_asset_path(mode: str, transparent: bool) -> str {
+    let variant = appearance_icon_variant(mode)
+    let suffix = if transparent { "-transparent" } else { "" }
+    "branding/icon-${variant}${suffix}.png"
+}
+
+/// Applies the four palette controls for a preset; callers may edit each value afterward.
+pub fn apply_appearance_preset(settings: Settings, mode: str) -> Settings {
+    if mode != "light" && mode != "dark" && mode != "true_black" { return settings.clone() }
+    let updated = settings.clone()
+    updated.appearance_mode = mode.clone()
+    updated.background = mode.clone()
+    updated.accent = "blue"
+    updated.foreground = if mode == "true_black" { "soft" } else { "bright" }
+    updated.contrast = if mode == "true_black" { "high" } else { "normal" }
+    updated
+}
+
+/// Reads known settings and leaves defaults in place for missing or unknown values.
+pub fn parse_settings(contents: str) -> Settings {
+    let settings = Settings {}
+    let lines = contents.split("\n")
+    // Read the previous four-line settings file so existing installs keep
+    // their accent, default view and visibility choices after this upgrade.
+    if !contents.contains("=") && lines.len() >= 4u64 {
+        for i in 1u64..4u64 { if lines[0].trim() == "${i}" { settings.accent = if i == 1u64 { "purple" } else if i == 2u64 { "teal" } else { "blue" } } }
+        settings.view_mode = match lines[1].trim() { "1" => .List, "2" => .Tiles, "3" => .LargeIcons, _ => .Details }
+        settings.show_hidden = lines[2].trim() == "1"
+        settings.show_preview = lines[3].trim() != "0"
+        return settings
+    }
+    for line in lines {
+        let value = line.trim()
+        if value == "appearance_mode=light" || value == "appearance_mode=dark" || value == "appearance_mode=true_black" { settings.appearance_mode = value[16..value.len()].clone() }
+        if value == "accent=blue" || value == "accent=purple" || value == "accent=teal" { settings.accent = value[7..value.len()].clone() }
+        if value == "background=light" || value == "background=dark" || value == "background=true_black" { settings.background = value[11..value.len()].clone() }
+        if value == "foreground=bright" || value == "foreground=soft" { settings.foreground = value[11..value.len()].clone() }
+        if value == "contrast=normal" || value == "contrast=high" { settings.contrast = value[9..value.len()].clone() }
+        if value == "view=details" { settings.view_mode = .Details }
+        if value == "view=list" { settings.view_mode = .List }
+        if value == "view=tiles" { settings.view_mode = .Tiles }
+        if value == "view=icons" { settings.view_mode = .LargeIcons }
+        if value == "show_hidden=true" { settings.show_hidden = true }
+        if value == "show_hidden=false" { settings.show_hidden = false }
+        if value == "show_preview=true" { settings.show_preview = true }
+        if value == "show_preview=false" { settings.show_preview = false }
+        if value == "icon_transparent=true" { settings.icon_transparent = true }
+        if value == "icon_transparent=false" { settings.icon_transparent = false }
+    }
+    settings
+}
+
+pub fn load_settings(file: str) -> Settings needs { std.sys.Fs } {
+    if file.is_empty() { return Settings {} }
+    let contents = std.sys.Fs.read_text(file) catch { _ => return Settings {} }
+    parse_settings(contents)
+}
+
+pub fn save_settings(file: str, settings: Settings) -> bool needs { std.sys.Fs } {
+    if file.is_empty() { return false }
+    let folder = std.path.parent(file) catch { _ => return false }
+    let view = match settings.view_mode { .Details => "details", .List => "list", .Tiles => "tiles", .LargeIcons => "icons" }
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write(file, std.bytes.of_str("appearance_mode=${settings.appearance_mode}\naccent=${settings.accent}\nbackground=${settings.background}\nforeground=${settings.foreground}\ncontrast=${settings.contrast}\nview=${view}\nshow_hidden=${settings.show_hidden}\nshow_preview=${settings.show_preview}\nicon_transparent=${settings.icon_transparent}\n"))?
+        true
+    } catch { _ => false }
+}

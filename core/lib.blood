@@ -43,6 +43,24 @@ pub struct RootRequest {
 }
 
 @derive(std.Json)
+pub struct FolderSizeRequest {
+    pub path: str,
+    pub refresh: bool,
+}
+
+@derive(std.Json)
+pub struct FolderSizeResponse {
+    pub job_id: i64,
+    pub path: str,
+    pub state: str,
+    pub bytes: u64,
+    pub files_seen: u64,
+    pub dirs_seen: u64,
+    pub errors: u64,
+    pub cached: bool,
+}
+
+@derive(std.Json)
 pub struct DirectoryEntry {
     pub name: str,
     pub path: str,

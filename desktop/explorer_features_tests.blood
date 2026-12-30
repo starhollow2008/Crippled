@@ -73,6 +73,38 @@ test "text preview bounds lines and rejects binary data" {
     assert text_preview(binary, 5u64) is .None
 }
 
+test "preview routing covers structured text and metadata formats" {
+    for name in ["readme.md", "rows.csv", "table.tsv", "settings.json", "events.jsonl", "feed.ndjson", "layout.xml", "vector.svg", "config.yaml", "config.toml", "notes.rst", "service.env", "query.sql"] {
+        assert text_preview_supported(name)
+    }
+    assert file_category("settings.json", 1u8) == .Code
+    assert file_category("rows.csv", 1u8) == .Text
+    assert !text_preview_supported("payload.bin")
+    let json = format_text_preview("settings.json", "{\"enabled\":true,\"count\":3}")
+    assert json is .Some
+    assert (json ?? "").contains("\n")
+    assert format_text_preview("settings.json", "{not-json}") == .Some("{not-json}")
+}
+
+test "GIF preview is animated while other images remain static" {
+    assert animated_image("loop.GIF")
+    assert decodable_image("loop.gif")
+    assert !animated_image("still.png")
+    assert !animated_image("clip.mp4")
+    assert gif_frame_allowed(640u32, 480u32, 0u64)
+    assert !gif_frame_allowed(0u32, 480u32, 0u64)
+    assert !gif_frame_allowed(5000u32, 5000u32, 0u64)
+    assert !gif_frame_allowed(100u32, 100u32, 47_999_999u64)
+}
+
+test "audio and video preview fall back honestly to the default player" {
+    assert external_media("track.flac")
+    assert external_media("clip.mp4")
+    assert !external_media("notes.md")
+    assert media_preview_fallback("track.flac").contains("default Windows audio player")
+    assert media_preview_fallback("clip.mp4").contains("no video surface")
+}
+
 test "grid columns follow the available width" {
     assert grid_columns(1000.0, 120.0) == 8u64
     assert grid_columns(50.0, 120.0) == 1u64
@@ -100,12 +132,12 @@ test "parent of a drive root is This PC" {
 }
 
 test "context menu offers delete, clipboard and background actions" {
-    let item = menu_ids(menu_entries(1u64, false, false, false))
+    let item = menu_ids(menu_entries(1u64, false, false, false, true, true))
     assert item.contains("delete")
     assert item.contains("cut")
     assert item.contains("copy")
     assert item.contains("rename")
-    let background = menu_ids(menu_entries(0u64, false, true, false))
+    let background = menu_ids(menu_entries(0u64, false, true, false, true, true))
     assert background.contains("paste")
     assert background.contains("new-folder")
     assert !background.contains("delete")

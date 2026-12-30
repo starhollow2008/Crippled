@@ -1,0 +1,109 @@
+﻿namespace explorer_desktop
+
+test "appearance preferences have stable defaults" {
+    let settings = Settings {}
+    assert settings.appearance_mode == "dark"
+    assert settings.accent == "blue"
+    assert settings.view_mode == ViewMode.Details
+    assert !settings.show_hidden
+    assert settings.show_preview
+    assert parse_settings("").accent == "blue"
+}
+
+test "settings parser reads appearance and visibility preferences" {
+    let settings = parse_settings("appearance_mode=true_black\naccent=teal\nbackground=true_black\nforeground=soft\ncontrast=high\nview=icons\nshow_hidden=true\nshow_preview=false\nicon_transparent=false\n")
+    assert settings.appearance_mode == "true_black"
+    assert settings.accent == "teal"
+    assert settings.background == "true_black"
+    assert settings.foreground == "soft"
+    assert settings.contrast == "high"
+    assert settings.view_mode == ViewMode.LargeIcons
+    assert settings.show_hidden
+    assert !settings.show_preview
+    assert !settings.icon_transparent
+    assert appearance_icon_variant("light") == "dawn"
+    assert appearance_icon_variant("dark") == "dusk"
+    assert appearance_icon_variant("true_black") == "noon"
+    assert icon_preview_asset_path("light", true) == "branding/icon-dawn-transparent.png"
+    assert icon_preview_asset_path("light", false) == "branding/icon-dawn.png"
+    assert icon_preview_asset_path("dark", true) == "branding/icon-dusk-transparent.png"
+    assert icon_preview_asset_path("dark", false) == "branding/icon-dusk.png"
+    assert icon_preview_asset_path("true_black", true) == "branding/icon-noon-transparent.png"
+    assert icon_preview_asset_path("true_black", false) == "branding/icon-noon.png"
+    assert parse_settings("appearance_mode=light\n").appearance_mode == "light"
+    assert parse_settings("appearance_mode=dark\n").appearance_mode == "dark"
+    assert parse_settings("appearance_mode=true_black\n").appearance_mode == "true_black"
+}
+
+test "settings parser migrates the previous four-line preferences format" {
+    let settings = parse_settings("2\n3\n1\n0")
+    assert settings.accent == "teal"
+    assert settings.view_mode == ViewMode.LargeIcons
+    assert settings.show_hidden
+    assert !settings.show_preview
+}
+
+test "appearance presets set all four palette controls and remain customizable" {
+    let light = apply_appearance_preset(Settings { accent: "teal", background: "dark", foreground: "soft", contrast: "high" }, "light")
+    assert light.appearance_mode == "light"
+    assert light.accent == "blue"
+    assert light.background == "light"
+    assert light.foreground == "bright"
+    assert light.contrast == "normal"
+
+    let dark = apply_appearance_preset(Settings {}, "dark")
+    assert dark.background == "dark"
+    assert dark.foreground == "bright"
+    assert dark.contrast == "normal"
+
+    let black = apply_appearance_preset(Settings {}, "true_black")
+    assert black.background == "true_black"
+    assert black.foreground == "soft"
+    assert black.contrast == "high"
+    black.accent = "purple"
+    black.foreground = "bright"
+    assert black.accent == "purple"
+    assert black.foreground == "bright"
+}
+
+test "settings path uses the per-user Crippled directory" {
+    assert settings_path("C:/Users/Example/AppData/Local").replace("\\", "/") == "C:/Users/Example/AppData/Local/Crippled/settings.txt"
+    assert settings_path("").is_empty()
+}
+
+test "settings save creates its folder and reloads the selected mode" {
+    provide { std.sys.MemFs } {
+        let file = "C:/appdata/Crippled/settings.txt"
+        assert save_settings(file, Settings { appearance_mode: "light", accent: "purple", background: "light", foreground: "bright", contrast: "normal", view_mode: .Tiles, show_hidden: true, show_preview: false, icon_transparent: false })
+        assert std.sys.Fs.exists(file) catch { _ => false }
+        let loaded = load_settings(file)
+        assert loaded.appearance_mode == "light"
+        assert loaded.accent == "purple"
+        assert loaded.background == "light"
+        assert loaded.foreground == "bright"
+        assert loaded.contrast == "normal"
+        assert loaded.view_mode == ViewMode.Tiles
+        assert loaded.show_hidden
+        assert !loaded.show_preview
+        assert !loaded.icon_transparent
+        assert save_settings(file, Settings {})
+        let reset = load_settings(file)
+        assert reset.accent == "blue"
+        assert reset.appearance_mode == "dark"
+        assert reset.background == "dark"
+        assert reset.foreground == "bright"
+        assert reset.contrast == "normal"
+        assert reset.view_mode == ViewMode.Details
+        assert !reset.show_hidden
+        assert reset.show_preview
+        assert reset.icon_transparent
+    }
+}
+
+test "missing settings file uses appearance defaults" {
+    provide { std.sys.MemFs } {
+        let settings = load_settings("C:/missing/settings.txt")
+        assert settings.accent == "blue"
+        assert settings.view_mode == ViewMode.Details
+    }
+}

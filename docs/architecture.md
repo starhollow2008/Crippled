@@ -48,6 +48,8 @@ Each plane has independent indexing state and health. A query can request one pl
 - Search is case-insensitive, Unicode-character-aware, deterministic, and independent of model availability.
 - The current ranking is exact name, name prefix, name substring, then path-only match.
 - The current shell API exposes `/api/v1/health`, `/api/v1/list`, `/api/v1/search`, and `/api/v1/index` on loopback port `47831`.
+- Folder sizes use `/api/v1/folder-size` to reuse a cached total or create a persisted job, and `/api/v1/folder-size/status?job_id=...` to advance a bounded batch and read progress. Each status request processes at most eight directory chunks and 512 entries; completed totals have a five-minute monotonic-time cache TTL and can be explicitly refreshed. The desktop requests folder rows only in the Details view and keeps normal filesystem browsing available when Shell cannot be reached.
+- Folder-size traversal is cooperative: it advances only when the desktop polls job status, not on a detached worker thread. `Fs.list` still materializes all immediate children of one directory, so an exceptionally large single directory can make one poll slow even though entry processing is capped.
 
 The current scanner uses the portable Blood `walk` package. Windows-specific MFT enumeration and USN journal change tracking are planned optimizations, not current behavior.
 

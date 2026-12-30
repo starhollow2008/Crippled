@@ -117,7 +117,7 @@ The following target behaviors are not implemented yet and must not be represent
 - Search filters and offset-based pagination are not implemented; the current endpoint has a bounded result limit.
 - The address can be edited directly or navigated through clickable breadcrumb segments. A native folder picker is deferred while the optional Blood Windows desktop-dialog package has an upstream x64 C compilation issue.
 - Details, List, Tiles, and Large Icons render distinct layouts; the last three are grids. Tabs keep their own folder and Back/Forward history. The layouts and behavior below replace the earlier Copy to/Move to workflow.
-- Video and audio playback, drag and drop, native Shell context menus, and a file clipboard shared with Windows Explorer are not implemented. Copy, move, ZIP and delete run synchronously without progress or cancel.
+- Embedded video/audio playback and media codec/property extraction are not implemented; the preview shows known file properties and opens the registered Windows player. Native Windows Explorer Shell context menus and a file clipboard shared with Windows Explorer are not implemented. In-app selected-item drag and drop moves items into folders; copy remains Ctrl+C/Ctrl+V. Copy, move, ZIP and delete run synchronously without progress or cancel.
 
 ### Desktop browsing behavior
 
@@ -125,7 +125,9 @@ The following target behaviors are not implemented yet and must not be represent
 - This PC lists the drive letters that exist. Known folders that Windows cannot resolve are left out. Folders can be pinned to the sidebar; pins are saved to `%LOCALAPPDATA%\Crippled\pins.txt`.
 - Typing in the search field filters the current folder by name; Enter searches the index.
 - Large folders render 500 items at a time.
-- PNG, JPEG, GIF, WebP, BMP, TGA, TIFF, QOI and PPM files get thumbnails and a preview. Space or double-click opens the built-in viewer; arrows step through pictures and Escape closes it. UTF-8 text files get a preview. Other files open in their default application.
+- Folder content sizes are requested on demand from Explorer Shell. A request returns a cached total unless the caller explicitly refreshes it. New calculations advance in bounded API batches and expose queued/running/complete/partial/unavailable states; the desktop never recursively walks a folder while rendering rows. When Shell is unavailable, browsing continues and folder sizes remain unknown.
+- PNG, JPEG, GIF, WebP, BMP, TGA, TIFF, QOI and PPM files get thumbnails and a preview. GIF previews animate with a bounded 100 ms cadence. Space or double-click opens the built-in viewer; arrows step through pictures and Escape closes it. Bounded UTF-8 previews cover Markdown, CSV/TSV, JSON, XML, YAML, TOML and common source/config formats. Audio/video show known file properties and an external-player fallback; the current UI host has no embedded media playback or codec/thumbnail API. Other files open in their default application. See [File Preview Support](file-preview.md).
+- The dedicated Settings page provides Light, Dark and True black appearance presets, independently editable Accent, Background, Foreground and Contrast controls, default view, hidden-file and preview-pane preferences, and persisted app-icon transparency intent. Runtime taskbar icon switching is unavailable through the current public UI host.
 
 ### Desktop file commands
 
@@ -133,6 +135,9 @@ The following target behaviors are not implemented yet and must not be represent
 - Ctrl+X, Ctrl+C and Ctrl+V move and copy files inside the app. Pasting never overwrites: name clashes become "name - Copy". A folder cannot be pasted into itself.
 - Ctrl+Z reverses moves, renames and newly created items. It does not restore deletions; use the Recycle Bin.
 - Ctrl+Shift+C copies paths as text. The context menu also offers Open with, Open in new tab, Pin, Open terminal here, Compress to ZIP, and Extract ZIP here (for .zip files only).
+- The custom context menu opens in a compact common-actions view. Show more options reveals the full action list; Show fewer options returns to the compact view. Paste actions are disabled until the in-app clipboard contains paths.
+- Clicking the name portion of an already singly selected item starts inline rename. Clicking an unselected item name still selects it, and Ctrl/Shift selection gestures are preserved.
+- Dragging a selected item carries the full selection. The preview follows the pointer above it (below only near the top edge), shows the item count and up to three names, and highlights a valid hovered folder as the move destination. Drops use the preflighted Move operation, reject self/descendant/current-parent targets and destination collisions, and record successful moves for Ctrl+Z. Escape or a canceled/outside drop does not change files. Use Ctrl+C/Ctrl+V to copy.
 
 ### Desktop selection behavior
 

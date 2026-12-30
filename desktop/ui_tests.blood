@@ -94,6 +94,19 @@ test "closing an inactive tab preserves the active tab" {
     assert state.current_path == "C:/Projects"
 }
 
+test "tabs can be reordered without changing their identities or active tab" {
+    let state = State {}
+    state.tabs.push(ExplorerTab { id: 1, path: "C:/One", label: "One" })
+    state.tabs.push(ExplorerTab { id: 2, path: "C:/Two", label: "Two" })
+    state.tabs.push(ExplorerTab { id: 3, path: "C:/Three", label: "Three" })
+    state.active_tab = 2
+    reorder_tab(mut state, 1, 2)
+    assert state.tabs[0].id == 2
+    assert state.tabs[1].id == 3
+    assert state.tabs[2].id == 1
+    assert state.active_tab == 2
+}
+
 test "Ctrl+A selection uses the visible folder entries" {
     let state = State {}
     state.entries.push(explorer_core.DirectoryEntry { name: "one.txt", path: "C:/one.txt", kind: 1, size: 1, modified_ns: 1, hidden: false })
@@ -175,6 +188,24 @@ test "pointer handler selects on left click and opens a context menu on right cl
     assert ctrl is .Send
     assert shift is .Send
     assert right is .Send
+}
+
+test "only a singly selected item name starts inline rename" {
+    let click = ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: 4.0, y: 4.0, rect: ui.Rect.zero(), mods: ui.Mods {}, time_ns: 7 }
+    let modified = ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: 4.0, y: 4.0, rect: ui.Rect.zero(), mods: ui.Mods { ctrl: true }, time_ns: 8 }
+    match selected_name_reply(true, 1u64, click) { .Send(.RenameSelected) => (), _ => assert false }
+    match selected_name_reply(false, 1u64, click) { .Pass => (), _ => assert false }
+    match selected_name_reply(true, 2u64, click) { .Pass => (), _ => assert false }
+    match selected_name_reply(true, 1u64, modified) { .Pass => (), _ => assert false }
+}
+
+test "drag target rejects self, descendants, and the current parent" {
+    let paths: Vec<str> = ["C:/work/source.txt", "C:/work/other.txt"]
+    assert drag_target_valid(paths, "C:/work/target")
+    assert !drag_target_valid(paths, "C:/work")
+    assert !drag_target_valid(["C:/work/source"], "C:/work/source/child")
+    assert !drag_target_valid(["C:/work/source.txt"], "C:/work/source.txt")
+    assert !drag_target_valid(paths, "")
 }
 
 test "double click opens a folder or launches a file" {
@@ -288,6 +319,16 @@ test "Escape cancels an open file operation dialog and is unbound otherwise" {
     }
     assert state.file_dialog.kind == .Closed
     assert escape_key_message(state) is .None
+    state.carrying = true
+    state.carried = true
+    state.drop_path = "C:/workspace/target"
+    match escape_key_message(state) { .Some(.CancelDrag) => (), _ => assert false }
+    provide { std.sys.Host, ui.WindowHost } {
+        ui.dispatch_with(mut ui.Scene.open<Msg>(64, 1280.0, 820.0), mut state, .CancelDrag, draw, on)
+    }
+    assert !state.carrying
+    assert !state.carried
+    assert state.drop_path.is_empty()
 }
 
 test "navigation closes an open file operation dialog" {
@@ -308,4 +349,58 @@ test "Quick Access warning survives unrelated shell status changes" {
     }
     assert state.quick_access_warning == "One or more Known Folders are unavailable."
     assert state.query == "needle"
+}
+
+test "folder size labels distinguish pending running partial complete and unavailable" {
+    let state = State {}
+    let folder = explorer_core.DirectoryEntry { name: "folder", path: "C:/folder", kind: 2u8, size: 0u64, modified_ns: 0i64, hidden: false }
+    state.folder_sizes.insert("C:/folder", FolderSizeUiState { job_id: 1, state: "queued", bytes: 0, errors: 0 })
+    assert folder_size_label(state, folder, "") == "Pending..."
+    state.folder_sizes.insert("C:/folder", FolderSizeUiState { job_id: 1, state: "running", bytes: 0, errors: 0 })
+    assert folder_size_label(state, folder, "") == "Calculating..."
+    state.folder_sizes.insert("C:/folder", FolderSizeUiState { job_id: 1, state: "partial", bytes: 1536, errors: 1 })
+    assert folder_size_label(state, folder, "") == "1 KB (partial)"
+    state.folder_sizes.insert("C:/folder", FolderSizeUiState { job_id: 1, state: "complete", bytes: 1536, errors: 0 })
+    assert folder_size_label(state, folder, "") == "1 KB"
+    state.folder_sizes.insert("C:/folder", FolderSizeUiState { job_id: 0, state: "unavailable", bytes: 0, errors: 1 })
+    assert folder_size_label(state, folder, "") == "Unavailable"
+}
+
+test "folder size requests are limited to Details folder browsing" {
+    let state = State {}
+    state.current_path = "C:/root"
+    state.entries.push(explorer_core.DirectoryEntry { name: "folder", path: "C:/root/folder", kind: 2u8, size: 0u64, modified_ns: 0i64, hidden: false })
+    assert visible_folder_sizes_pending(state)
+    state.view_mode = ViewMode.List
+    assert !visible_folder_sizes_pending(state)
+    state.view_mode = ViewMode.Details
+    state.results_mode = true
+    assert !visible_folder_sizes_pending(state)
+}
+
+test "footer settings opens a dedicated page and Escape returns to Explorer" {
+    let state = State {}
+    provide { std.sys.Host, ui.WindowHost } {
+        let scene = ui.Scene.open<Msg>(64, 1280.0, 820.0)
+        ui.dispatch_with(mut scene, mut state, .ToggleSettings, draw, on)
+        assert state.settings_open
+        ui.dispatch_with(mut scene, mut state, .CloseSettings, draw, on)
+    }
+    assert !state.settings_open
+}
+
+test "appearance preset and individual palette settings remain independent" {
+    let state = State {}
+    provide { std.sys.Host, ui.WindowHost } {
+        let scene = ui.Scene.open<Msg>(64, 1280.0, 820.0)
+        ui.dispatch_with(mut scene, mut state, .SetAppearanceMode("true_black"), draw, on)
+        assert state.settings.background == "true_black"
+        assert state.settings.foreground == "soft"
+        assert state.settings.contrast == "high"
+        ui.dispatch_with(mut scene, mut state, .SetAccentColor("purple"), draw, on)
+        ui.dispatch_with(mut scene, mut state, .SetForegroundColor("bright"), draw, on)
+    }
+    assert state.settings.accent == "purple"
+    assert state.settings.foreground == "bright"
+    assert state.settings.background == "true_black"
 }

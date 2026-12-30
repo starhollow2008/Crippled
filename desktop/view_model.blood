@@ -29,12 +29,37 @@ pub fn file_category(name: str, kind: u8) -> FileCategory {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tga" | "tif" | "tiff" | "qoi" | "ppm" | "svg" | "ico" | "heic" => .Image
         "mp4" | "mkv" | "mov" | "webm" | "avi" | "wmv" => .Video
         "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" => .Audio
-        "txt" | "md" | "markdown" | "log" | "csv" | "ini" | "cfg" => .Text
-        "json" | "xml" | "yaml" | "yml" | "toml" | "html" | "htm" | "css" | "js" | "ts" | "py" | "rs" | "blood" | "cs" | "c" | "h" | "cpp" | "java" | "go" | "ps1" | "sh" | "bat" => .Code
+        "txt" | "md" | "markdown" | "rst" | "adoc" | "log" | "csv" | "tsv" | "ini" | "cfg" | "conf" | "env" | "properties" => .Text
+        "json" | "jsonc" | "jsonl" | "ndjson" | "xml" | "xhtml" | "yaml" | "yml" | "toml" | "html" | "htm" | "css" | "scss" | "less" | "js" | "jsx" | "ts" | "tsx" | "py" | "rs" | "blood" | "cs" | "c" | "h" | "cpp" | "java" | "go" | "ps1" | "sh" | "bat" | "sql" => .Code
         "zip" | "7z" | "rar" | "tar" | "gz" | "xz" => .Archive
         "exe" | "msi" | "lnk" => .App
         "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" => .Document
         _ => .Other
+    }
+}
+
+pub fn text_preview_supported(name: str) -> bool {
+    match extension_of(name) {
+        "txt" | "md" | "markdown" | "rst" | "adoc" | "log" | "csv" | "tsv" | "ini" | "cfg" | "conf" | "env" | "properties"
+        | "json" | "jsonc" | "jsonl" | "ndjson" | "xml" | "xhtml" | "svg" | "yaml" | "yml" | "toml" | "html" | "htm"
+        | "css" | "scss" | "less" | "js" | "jsx" | "ts" | "tsx" | "py" | "rs" | "blood" | "cs" | "c" | "h"
+        | "cpp" | "java" | "go" | "ps1" | "sh" | "bat" | "sql" => true
+        _ => false,
+    }
+}
+
+pub fn animated_image(name: str) -> bool { extension_of(name) == "gif" }
+
+pub fn external_media(name: str) -> bool {
+    match file_category(name, 1u8) { .Audio | .Video => true, _ => false }
+}
+
+pub fn media_preview_fallback(name: str) -> str {
+    let format = std.text.upper(extension_of(name))
+    match file_category(name, 1u8) {
+        .Audio => "Audio file\nFormat: ${format}\nPlayback: Open in the default Windows audio player\nEmbedded playback and codec/tag metadata are not exposed by the current UI host.",
+        .Video => "Video file\nFormat: ${format}\nPlayback: Open in the default Windows video player\nThe current UI host exposes no video surface, thumbnail provider, or codec metadata API.",
+        _ => "",
     }
 }
 
@@ -58,6 +83,11 @@ pub fn text_preview(bytes: [u8], max_lines: u64) -> Option<str> {
         kept.push(line)
     }
     .Some(std.text.join(kept, "\n"))
+}
+
+pub fn format_text_preview(name: str, source: str) -> Option<str> {
+    let formatted = if extension_of(name) == "json" { std.json.format_pretty(source) catch { _ => source } } else { source }
+    text_preview(std.bytes.of_str(formatted).view_of(), 24u64)
 }
 
 pub fn grid_columns(width: f32, cell: f32) -> u64 {

@@ -1,0 +1,189 @@
+namespace explorer_shell
+
+const FOLDER_SIZE_DIRS_PER_POLL: u64 = 8
+const FOLDER_SIZE_ENTRIES_PER_POLL: u64 = 512
+const FOLDER_SIZE_CACHE_TTL_NS: u64 = 300_000_000_000
+
+@derive(std.Json)
+priv struct FolderSizePending {
+    path: str,
+    offset: u64,
+}
+
+@derive(std.Json)
+priv struct FolderSizeFrontier {
+    pending: Vec<FolderSizePending>,
+}
+
+priv fn folder_size_i64(value: bsqlite.OwnedVal) -> i64 {
+    match value {
+        .Int(value) => value,
+        _ => 0,
+    }
+}
+
+priv fn folder_size_text(value: bsqlite.OwnedVal) -> str {
+    match value {
+        .Text(bytes) => std.text.from_utf8(bytes) catch { _ => "" },
+        _ => "",
+    }
+}
+
+priv fn folder_size_cache_fresh(now_ns: u64, computed_ns: i64) -> bool {
+    computed_ns >= 0 && now_ns >= computed_ns.to_u64() && now_ns - computed_ns.to_u64() <= FOLDER_SIZE_CACHE_TTL_NS
+}
+
+priv fn folder_size_response(
+    job_id: i64,
+    path: str,
+    state: str,
+    bytes: i64,
+    files_seen: i64,
+    dirs_seen: i64,
+    errors: i64,
+    cached: bool,
+) -> explorer_core.FolderSizeResponse {
+    explorer_core.FolderSizeResponse {
+        job_id: job_id,
+        path: path.clone(),
+        state: state.clone(),
+        bytes: if bytes < 0 { 0 } else { bytes.to_u64() },
+        files_seen: if files_seen < 0 { 0 } else { files_seen.to_u64() },
+        dirs_seen: if dirs_seen < 0 { 0 } else { dirs_seen.to_u64() },
+        errors: if errors < 0 { 0 } else { errors.to_u64() },
+        cached: cached,
+    }
+}
+
+/// Starts a cached or queued folder-size calculation. Refresh bypasses the
+/// completed cache and starts a new traversal after any active job is reused.
+pub fn start_folder_size(mut db: bsqlite.Database, request: explorer_core.FolderSizeRequest) -> explorer_core.FolderSizeResponse needs { std.sys.Fs } {
+    let canonical = std.sys.Fs.resolve(request.path) catch {
+        _ => return folder_size_response(0, request.path, "unavailable", 0, 0, 0, 1, false)
+    }
+    let root_stat = std.sys.Fs.lstat(canonical.clone()) catch {
+        _ => return folder_size_response(0, canonical, "unavailable", 0, 0, 0, 1, false)
+    }
+    if !(root_stat.kind is .Dir) {
+        return folder_size_response(0, canonical, "unavailable", 0, 0, 0, 1, false)
+    }
+    if !request.refresh {
+        let cached = db.query_params(
+            "SELECT bytes, files_seen, dirs_seen, errors, computed_ns FROM folder_sizes WHERE path = ?",
+            [bsqlite.OwnedVal.Text(std.bytes.of_str(canonical))],
+        ) catch { _ => return folder_size_response(0, canonical, "unavailable", 0, 0, 0, 1, false) }
+        if !cached.rows.is_empty() {
+            let row = cached.rows[0]
+            let computed_ns = folder_size_i64(row.vals.get_cloned(4) ?? bsqlite.OwnedVal.Null)
+            let now_ns = std.perf.now_ns()
+            if folder_size_cache_fresh(now_ns, computed_ns) {
+                let cached_errors = folder_size_i64(row.vals.get_cloned(3) ?? bsqlite.OwnedVal.Null)
+                return folder_size_response(0, canonical, if cached_errors == 0 { "complete" } else { "partial" }, folder_size_i64(row.vals.get_cloned(0) ?? bsqlite.OwnedVal.Null), folder_size_i64(row.vals.get_cloned(1) ?? bsqlite.OwnedVal.Null), folder_size_i64(row.vals.get_cloned(2) ?? bsqlite.OwnedVal.Null), cached_errors, true)
+            }
+        }
+    }
+    let active = db.query_params(
+        "SELECT id, state, bytes, files_seen, dirs_seen, errors FROM folder_size_jobs WHERE path = ? AND state IN ('queued', 'running') ORDER BY id DESC LIMIT 1",
+        [bsqlite.OwnedVal.Text(std.bytes.of_str(canonical))],
+    ) catch { _ => return folder_size_response(0, canonical, "unavailable", 0, 0, 0, 1, false) }
+    if !active.rows.is_empty() {
+        let row = active.rows[0]
+        return folder_size_response(folder_size_i64(row.vals.get_cloned(0) ?? bsqlite.OwnedVal.Null), canonical, folder_size_text(row.vals.get_cloned(1) ?? bsqlite.OwnedVal.Null), folder_size_i64(row.vals.get_cloned(2) ?? bsqlite.OwnedVal.Null), folder_size_i64(row.vals.get_cloned(3) ?? bsqlite.OwnedVal.Null), folder_size_i64(row.vals.get_cloned(4) ?? bsqlite.OwnedVal.Null), folder_size_i64(row.vals.get_cloned(5) ?? bsqlite.OwnedVal.Null), false)
+    }
+    let frontier = std.json.encode(FolderSizeFrontier { pending: [FolderSizePending { path: canonical.clone(), offset: 0 }] })
+    let _ = db.exec_params(
+        "INSERT INTO folder_size_jobs(path, state, frontier) VALUES(?, 'queued', ?)",
+        [bsqlite.OwnedVal.Text(std.bytes.of_str(canonical.clone())), bsqlite.OwnedVal.Text(std.bytes.of_str(frontier))],
+    ) catch { _ => return folder_size_response(0, canonical, "unavailable", 0, 0, 0, 1, false) }
+    let created = db.query("SELECT last_insert_rowid()") catch {
+        _ => return folder_size_response(0, canonical, "unavailable", 0, 0, 0, 1, false)
+    }
+    if created.rows.is_empty() { return folder_size_response(0, canonical, "unavailable", 0, 0, 0, 1, false) }
+    folder_size_response(folder_size_i64(created.rows[0].vals.get_cloned(0) ?? bsqlite.OwnedVal.Null), canonical, "queued", 0, 0, 0, 0, false)
+}
+
+test "folder size cache freshness expires after five minutes and after clock reset" {
+    assert folder_size_cache_fresh(1000u64, 900i64)
+    assert !folder_size_cache_fresh(300_000_000_901u64, 900i64)
+    assert !folder_size_cache_fresh(100u64, 900i64)
+}
+
+/// Advances at most eight directory chunks and 512 entries per poll. The
+/// frontier and counters are persisted so the desktop never recursively walks.
+pub fn advance_folder_size(mut db: bsqlite.Database, job_id: i64) -> explorer_core.FolderSizeResponse needs { std.sys.Fs } {
+    let rows = db.query_params(
+        "SELECT path, state, frontier, bytes, files_seen, dirs_seen, errors FROM folder_size_jobs WHERE id = ?",
+        [bsqlite.OwnedVal.Int(job_id)],
+    ) catch { _ => return folder_size_response(job_id, "", "unavailable", 0, 0, 0, 1, false) }
+    if rows.rows.is_empty() { return folder_size_response(job_id, "", "unavailable", 0, 0, 0, 1, false) }
+    let row = rows.rows[0]
+    let path = folder_size_text(row.vals.get_cloned(0) ?? bsqlite.OwnedVal.Null)
+    let state = folder_size_text(row.vals.get_cloned(1) ?? bsqlite.OwnedVal.Null)
+    let frontier_json = folder_size_text(row.vals.get_cloned(2) ?? bsqlite.OwnedVal.Null)
+    let bytes = folder_size_i64(row.vals.get_cloned(3) ?? bsqlite.OwnedVal.Null)
+    let files_seen = folder_size_i64(row.vals.get_cloned(4) ?? bsqlite.OwnedVal.Null)
+    let dirs_seen = folder_size_i64(row.vals.get_cloned(5) ?? bsqlite.OwnedVal.Null)
+    let errors = folder_size_i64(row.vals.get_cloned(6) ?? bsqlite.OwnedVal.Null)
+    if state == "complete" || state == "partial" || state == "unavailable" {
+        return folder_size_response(job_id, path, state, bytes, files_seen, dirs_seen, errors, false)
+    }
+    let frontier_state = std.json.decode<FolderSizeFrontier>(frontier_json) catch {
+        _ => return folder_size_response(job_id, path, "unavailable", bytes, files_seen, dirs_seen, errors + 1, false)
+    }
+    let pending = frontier_state.pending
+    let visited: u64 = 0
+    let processed: u64 = 0
+    while visited < FOLDER_SIZE_DIRS_PER_POLL && processed < FOLDER_SIZE_ENTRIES_PER_POLL && !pending.is_empty() {
+        let current = pending.pop() catch { _ => break }
+        let directory = current.path.clone()
+        if current.offset == 0 { dirs_seen += 1 }
+        visited += 1
+        let entries = std.sys.Fs.list(directory.clone()) catch {
+            _ => { errors += 1; continue }
+        }
+        for index in current.offset..entries.len() {
+            if processed >= FOLDER_SIZE_ENTRIES_PER_POLL {
+                pending.push(FolderSizePending { path: directory.clone(), offset: index })
+                break
+            }
+            let entry = entries.get_cloned(index) ?? continue
+            processed += 1
+            let child = std.path.join_in(std.path.host_flavor(), directory.clone(), entry.name)
+            let stat = std.sys.Fs.lstat(child.clone()) catch { _ => { errors += 1; continue } }
+            match stat.kind {
+                .Dir => pending.push(FolderSizePending { path: child, offset: 0 }),
+                .File => { bytes += stat.len.to_i64(); files_seen += 1 },
+                .Symlink => (),
+                .Other => (),
+            }
+        }
+    }
+    let next_state = if pending.is_empty() { if errors == 0 { "complete" } else { "partial" } } else { "running" }
+    let frontier_next = std.json.encode(FolderSizeFrontier { pending: pending.clone() })
+    let _ = db.exec_params(
+        "UPDATE folder_size_jobs SET state = ?, frontier = ?, bytes = ?, files_seen = ?, dirs_seen = ?, errors = ? WHERE id = ?",
+        [
+            bsqlite.OwnedVal.Text(std.bytes.of_str(next_state)),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(frontier_next)),
+            bsqlite.OwnedVal.Int(bytes),
+            bsqlite.OwnedVal.Int(files_seen),
+            bsqlite.OwnedVal.Int(dirs_seen),
+            bsqlite.OwnedVal.Int(errors),
+            bsqlite.OwnedVal.Int(job_id),
+        ],
+    ) catch { _ => return folder_size_response(job_id, path, "unavailable", bytes, files_seen, dirs_seen, errors + 1, false) }
+    if next_state == "complete" || next_state == "partial" {
+        let _ = db.exec_params(
+            "INSERT INTO folder_sizes(path, bytes, files_seen, dirs_seen, errors, computed_ns) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET bytes=excluded.bytes, files_seen=excluded.files_seen, dirs_seen=excluded.dirs_seen, errors=excluded.errors, computed_ns=excluded.computed_ns",
+            [
+                bsqlite.OwnedVal.Text(std.bytes.of_str(path.clone())),
+                bsqlite.OwnedVal.Int(bytes),
+                bsqlite.OwnedVal.Int(files_seen),
+                bsqlite.OwnedVal.Int(dirs_seen),
+                bsqlite.OwnedVal.Int(errors),
+                bsqlite.OwnedVal.Int(std.perf.now_ns().to_i64()),
+            ],
+        ) catch { _ => 0i64 }
+    }
+    folder_size_response(job_id, path, next_state, bytes, files_seen, dirs_seen, errors, false)
+}

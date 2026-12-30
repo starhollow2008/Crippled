@@ -37,6 +37,18 @@ pub fn ensure_schema(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails 
         "CREATE INDEX IF NOT EXISTS files_root_lookup ON files(root, name_folded)",
         [],
     )?
+    let _ = db.exec_params(
+        "CREATE TABLE IF NOT EXISTS folder_sizes (path TEXT PRIMARY KEY, bytes INTEGER NOT NULL, files_seen INTEGER NOT NULL, dirs_seen INTEGER NOT NULL, errors INTEGER NOT NULL, computed_ns INTEGER NOT NULL DEFAULT 0)",
+        [],
+    )?
+    let _ = db.exec_params(
+        "CREATE TABLE IF NOT EXISTS folder_size_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL, state TEXT NOT NULL, frontier TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0, files_seen INTEGER NOT NULL DEFAULT 0, dirs_seen INTEGER NOT NULL DEFAULT 0, errors INTEGER NOT NULL DEFAULT 0)",
+        [],
+    )?
+    let _ = db.exec_params(
+        "CREATE INDEX IF NOT EXISTS folder_size_jobs_path_state ON folder_size_jobs(path, state)",
+        [],
+    )?
     ()
 }
 

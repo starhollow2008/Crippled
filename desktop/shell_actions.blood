@@ -33,6 +33,11 @@ pub fn terminal_script(folder: str) -> str {
     "Start-Process powershell.exe -WorkingDirectory ([WildcardPattern]::Escape(${ps_quote(folder)})) -ArgumentList '-NoExit'"
 }
 
+/// Extracts the icon configured on a Windows shortcut (falling back to its target).
+pub fn shortcut_icon_script(path: str, output: str) -> str {
+    "$$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Drawing; $$shell=New-Object -ComObject WScript.Shell; $$link=$$shell.CreateShortcut(${ps_quote(path)}); $$location=$$link.IconLocation; $$iconPath=$$link.TargetPath; if($$location){ $$parts=$$location -split ',(?=[0-9-]+$$)',2; $$iconPath=$$parts[0].Trim().Trim('\\\"'); }; if(!$$iconPath -or !(Test-Path -LiteralPath $$iconPath)){ exit 2 }; $$icon=[System.Drawing.Icon]::ExtractAssociatedIcon($$iconPath); if(!$$icon){ exit 3 }; $$bitmap=$$icon.ToBitmap(); try { $$bitmap.Save(${ps_quote(output)},[System.Drawing.Imaging.ImageFormat]::Png) } finally { $$bitmap.Dispose(); $$icon.Dispose() }"
+}
+
 pub fn run_powershell(script: str) -> bool needs { std.sys.Process } {
     let command = std.sys.command("powershell.exe")
     std.sys.arg(mut command, "-NoProfile")

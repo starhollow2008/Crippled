@@ -44,6 +44,25 @@ priv fn fetch_index(root: str) -> Option<explorer_core.IndexSummary> needs { htt
     .Some(decoded)
 }
 
+priv fn fetch_folder_size(path: str, refresh: bool) -> Option<explorer_core.FolderSizeResponse> needs { http.Call, http.Client } {
+    let url = "${SHELL_BASE}${explorer_core.API_PREFIX}/folder-size"
+    let request = http.ClientRequest.post(url).with_json(explorer_core.FolderSizeRequest { path: path.clone(), refresh: refresh })
+    let response = http.Client.execute(request) catch { _ => return .None }
+    if response.status != 202u16 { return .None }
+    let body = std.text.from_utf8(response.body) catch { _ => return .None }
+    let decoded = std.json.decode<explorer_core.FolderSizeResponse>(body) catch { _ => return .None }
+    .Some(decoded)
+}
+
+priv fn fetch_folder_size_status(job_id: i64) -> Option<explorer_core.FolderSizeResponse> needs { http.Call, http.Client } {
+    let url = "${SHELL_BASE}${explorer_core.API_PREFIX}/folder-size/status?job_id=${job_id}"
+    let response = http.Client.execute(http.ClientRequest.get(url)) catch { _ => return .None }
+    if response.status != 200u16 { return .None }
+    let body = std.text.from_utf8(response.body) catch { _ => return .None }
+    let decoded = std.json.decode<explorer_core.FolderSizeResponse>(body) catch { _ => return .None }
+    .Some(decoded)
+}
+
 priv fn local_health() -> Option<explorer_core.HealthResponse> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     provide {
         LocalShellLookup,
@@ -71,6 +90,28 @@ priv fn local_index(root: str) -> Option<explorer_core.IndexSummary> needs { std
         http.Call.FromClient,
     } {
         fetch_index(root)
+    }
+}
+
+/// Returns None when Shell is unavailable; callers should keep normal browsing active.
+pub fn local_folder_size(path: str, refresh: bool) -> Option<explorer_core.FolderSizeResponse> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    provide {
+        LocalShellLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        http.Call.FromClient,
+    } {
+        fetch_folder_size(path, refresh)
+    }
+}
+
+/// Advances one bounded Shell traversal batch and returns its current state.
+pub fn local_folder_size_status(job_id: i64) -> Option<explorer_core.FolderSizeResponse> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    provide {
+        LocalShellLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        http.Call.FromClient,
+    } {
+        fetch_folder_size_status(job_id)
     }
 }
 

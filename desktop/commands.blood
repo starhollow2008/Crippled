@@ -9,16 +9,42 @@ priv fn action_if(id: str, label: str, shortcut: str, enabled: bool) -> ui.kit.M
 }
 
 /// The context menu for `count` selected items, or for the folder background.
-pub fn menu_entries(count: u64, is_folder: bool, background: bool, is_zip: bool) -> Vec<ui.kit.MenuEntry> {
+pub fn menu_entries(count: u64, is_folder: bool, background: bool, is_zip: bool, can_paste: bool, extended: bool) -> Vec<ui.kit.MenuEntry> {
     let e: Vec<ui.kit.MenuEntry> = []
+    if !extended {
+        if background || count == 0u64 {
+            e.push(action("new-folder", "New folder", "Ctrl+Shift+N"))
+            e.push(action("new-file", "New text file", ""))
+            e.push(action_if("paste", "Paste", "Ctrl+V", can_paste))
+            e.push(.Separator)
+            e.push(action("refresh", "Refresh", "F5"))
+            e.push(action("more", "Show more options", ""))
+            return e
+        }
+        let one = count == 1u64
+        e.push(action_if("open", "Open", "Enter", one))
+        e.push(.Separator)
+        e.push(action("cut", "Cut", "Ctrl+X"))
+        e.push(action("copy", "Copy", "Ctrl+C"))
+        if one && is_folder { e.push(action_if("paste-into", "Paste into folder", "Ctrl+V", can_paste)) }
+        e.push(.Separator)
+        e.push(action_if("rename", "Rename", "F2", one))
+        e.push(.Action { id: "delete", label: "Delete", shortcut: "Del", disabled: false, destructive: true })
+        e.push(.Separator)
+        e.push(action_if("properties", "Properties", "Alt+Enter", one))
+        e.push(action("more", "Show more options", ""))
+        return e
+    }
     if background || count == 0u64 {
         e.push(action("new-folder", "New folder", "Ctrl+Shift+N"))
         e.push(action("new-file", "New text file", ""))
-        e.push(action("paste", "Paste", "Ctrl+V"))
+        e.push(action_if("paste", "Paste", "Ctrl+V", can_paste))
         e.push(.Separator)
         e.push(action("refresh", "Refresh", "F5"))
         e.push(action("terminal", "Open terminal here", ""))
         e.push(action("pin", "Pin this folder", ""))
+        e.push(.Separator)
+        e.push(action("less", "Show fewer options", ""))
         return e
     }
     let one = count == 1u64
@@ -32,7 +58,7 @@ pub fn menu_entries(count: u64, is_folder: bool, background: bool, is_zip: bool)
     e.push(.Separator)
     e.push(action("cut", "Cut", "Ctrl+X"))
     e.push(action("copy", "Copy", "Ctrl+C"))
-    if one && is_folder { e.push(action("paste-into", "Paste into folder", "")) }
+    if one && is_folder { e.push(action_if("paste-into", "Paste into folder", "Ctrl+V", can_paste)) }
     e.push(action("copy-path", "Copy as path", "Ctrl+Shift+C"))
     e.push(.Separator)
     e.push(action_if("rename", "Rename", "F2", one))
@@ -41,6 +67,8 @@ pub fn menu_entries(count: u64, is_folder: bool, background: bool, is_zip: bool)
     if one && !is_folder && is_zip { e.push(action("unzip", "Extract ZIP here", "")) }
     e.push(.Separator)
     e.push(action_if("properties", "Properties", "Alt+Enter", one))
+    e.push(.Separator)
+    e.push(action("less", "Show fewer options", ""))
     e
 }
 

@@ -1,7 +1,7 @@
 namespace explorer_desktop
 
 test "single item commands are disabled for a multi selection" {
-    let entries = menu_entries(2u64, false, false, false)
+    let entries = menu_entries(2u64, false, false, false, true, true)
     for entry in entries {
         match entry {
             .Action { id, disabled, .. } => {
@@ -14,7 +14,7 @@ test "single item commands are disabled for a multi selection" {
 }
 
 test "folders offer tab, pin and paste actions" {
-    let ids = menu_ids(menu_entries(1u64, true, false, false))
+    let ids = menu_ids(menu_entries(1u64, true, false, false, true, true))
     assert ids.contains("open-tab")
     assert ids.contains("pin")
     assert ids.contains("paste-into")
@@ -22,6 +22,37 @@ test "folders offer tab, pin and paste actions" {
 }
 
 test "extract is only offered for a zip file" {
-    assert menu_ids(menu_entries(1u64, false, false, true)).contains("unzip")
-    assert !menu_ids(menu_entries(1u64, false, false, false)).contains("unzip")
+    assert menu_ids(menu_entries(1u64, false, false, true, true, true)).contains("unzip")
+    assert !menu_ids(menu_entries(1u64, false, false, false, true, true)).contains("unzip")
+}
+
+test "compact menu exposes common commands and the extended menu preserves specialist actions" {
+    let compact = menu_ids(menu_entries(1u64, false, false, false, true, false))
+    assert compact == ["open", "", "cut", "copy", "", "rename", "delete", "", "properties", "more"]
+    let extended = menu_ids(menu_entries(1u64, false, false, true, true, true))
+    assert extended.contains("open-with")
+    assert extended.contains("copy-path")
+    assert extended.contains("zip")
+    assert extended.contains("unzip")
+    assert extended.contains("less")
+}
+
+test "compact background menu disables paste without an app clipboard" {
+    let ids = menu_ids(menu_entries(0u64, false, true, false, false, false))
+    assert ids == ["new-folder", "new-file", "paste", "", "refresh", "more"]
+    let entries = menu_entries(0u64, false, true, false, false, false)
+    for entry in entries {
+        match entry { .Action { id, disabled, .. } if id == "paste" => assert disabled, _ => () }
+    }
+}
+
+test "extended background and folder menus also gate paste actions" {
+    let background = menu_entries(0u64, false, true, false, false, true)
+    let folder = menu_entries(1u64, true, false, false, false, true)
+    for entry in background {
+        match entry { .Action { id, disabled, .. } if id == "paste" => assert disabled, _ => () }
+    }
+    for entry in folder {
+        match entry { .Action { id, disabled, .. } if id == "paste-into" => assert disabled, _ => () }
+    }
 }

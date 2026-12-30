@@ -19,17 +19,22 @@ All paths are relative to the repository root.
 
 | Asset | Format / dimensions | Intended use |
 | --- | --- | --- |
-| `assets/branding/wordmark.svg` | SVG, 800 x 420 | Primary horizontal wordmark and tagline on dark surfaces |
-| `assets/branding/wordmark-light.svg` | SVG | Wordmark variant for light surfaces |
-| `assets/branding/mark.svg` | SVG, 512 × 512 | Primary red folder mark |
-| `assets/branding/mark-light.svg` | SVG | Light mark variant |
-| `assets/branding/mark-dark.svg` | SVG | Ink mark variant |
-| `assets/branding/icon.svg` | SVG, 512 × 512 | Rounded application icon on ink |
-| `assets/branding/icon-red.svg` | SVG, 512 × 512 | Rounded red-background icon variant |
+| `assets/branding/wordmark-dusk.svg` | SVG, 800 x 420 | Red mark and ivory wordmark on an ink background |
+| `assets/branding/wordmark-dawn.svg` | SVG, 800 x 420 | Ivory mark and wordmark on a red background |
+| `assets/branding/wordmark-noon.svg` | SVG, 800 x 420 | Ink mark and wordmark on an ivory background |
+| `assets/branding/mark-dusk.svg` | SVG, 512 × 512 | Primary red folder mark |
+| `assets/branding/mark-dawn.svg` | SVG, 512 � 512 | Ivory folder mark for the dawn scheme |
+| `assets/branding/mark-noon.svg` | SVG, 512 � 512 | Ink folder mark for the noon scheme |
+| `assets/branding/icon-dusk.svg` | SVG, 512 × 512 | Rounded application icon on ink |
+| `assets/branding/icon-dawn.svg` | SVG, 512 × 512 | Rounded application icon on red |
+| `assets/branding/icon-noon.svg` | SVG, 512 × 512 | Rounded application icon on ivory, using the ink mark |
+| `assets/branding/icon-dusk.png` / `.ico` | PNG 1024 × 1024; ICO 16–256 px | Raster and Windows icon exports for dusk |
+| `assets/branding/icon-dawn.png` / `.ico` | PNG 1024 × 1024; ICO 16–256 px | Raster and Windows icon exports for dawn |
+| `assets/branding/icon-noon.png` / `.ico` | PNG 1024 × 1024; ICO 16–256 px | Raster and Windows icon exports for noon |
 | `assets/branding/icon.png` | PNG, 1024 × 1024 | Raster icon for tools and platforms that need PNG |
 | `assets/branding/icon.ico` | ICO, 256 × 256 | Windows icon source for a future executable resource step |
 
-The build copies the complete `assets/branding/` directory to `dist/branding/` beside the generated executables. This makes the approved artwork available to installers, launchers, and downstream packaging without duplicating source assets.
+All three wordmarks have opaque, full-canvas backgrounds matching their icon variants: dusk/ink, dawn/red, and noon/ivory. The three icon variants share identical artwork geometry and differ only by the dusk/dawn/noon palette. Each variant is supplied as SVG, PNG and multi-resolution ICO. The build copies the complete `assets/branding/` directory to `dist/branding/` beside the generated executables. This makes the approved artwork available to installers, launchers, and downstream packaging without duplicating source assets.
 
 ## Windows executable icon
 

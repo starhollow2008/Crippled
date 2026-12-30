@@ -8,6 +8,14 @@ const VIEWER_EDGE: u32 = 2048u32
 const THUMB_CACHE: u64 = 400u64
 
 enum Msg {
+    OpenSettings,
+    CloseSettings,
+    SetAppearanceMode(str),
+    SetAccentColor(str),
+    SetBackgroundColor(str),
+    SetForegroundColor(str),
+    SetContrastColor(str),
+    SetIconTransparent(bool),
     QueryChanged(str),
     PathChanged(str),
     ToggleAddressEdit,
@@ -16,6 +24,21 @@ enum Msg {
     ClearSelection,
     ToggleSelected,
     SelectAll,
+    ResizeStart(bool),
+    Resize(f32),
+    ResizeEnd,
+    DividerLeave,
+    DragStart(f32, f32, bool),
+    DragMove(f32, f32, u64),
+    DragEnd,
+    CancelDrag,
+    ToggleSettings,
+    DragOrigin(f32, f32, f32, f32, u64),
+    ColStart(u64, f32),
+    ColMove(f32),
+    ColEnd,
+    RowPress(str, f32, f32),
+    JumpToLetter(str),
     MoveSelection(i64, SelectionGesture),
     JumpSelection(bool),
     Navigate(str),
@@ -33,6 +56,9 @@ enum Msg {
     NewTab,
     OpenInTab(str),
     SwitchTab(u64),
+    TabDragStart(u64),
+    TabDragOver(u64),
+    TabDragEnd,
     CloseTab(u64),
     SetSort(SortKey),
     CycleSort,
@@ -68,6 +94,8 @@ enum Msg {
     ViewerStep(i64),
     ShowMore,
     LoadNext,
+    PollFolderSizes,
+    PreviewAnimationStep,
 }
 
 enum UndoAction {
@@ -76,6 +104,7 @@ enum UndoAction {
 }
 
 struct State {
+    settings: Settings = Settings {},
     query: str = "",
     results_mode: bool = false,
     current_path: str = "",
@@ -104,26 +133,68 @@ struct State {
     tabs: Vec<ExplorerTab> = [],
     active_tab: u64 = 1,
     next_tab_id: u64 = 2,
+    dragged_tab: u64 = 0u64,
     sort_key: SortKey = SortKey.Name,
     sort_descending: bool = false,
     file_dialog: FileOperationDialog = FileOperationDialog.new(),
     show_preview: bool = true,
     context_menu: ui.kit.MenuState = ui.kit.MenuState {},
     menu_background: bool = false,
+    menu_extended: bool = false,
     menu_x: f32 = 240.0,
     menu_y: f32 = 160.0,
     clipboard: FileClipboard = FileClipboard {},
     undo: Vec<UndoAction> = [],
     confirm_delete: Vec<str> = [],
     limit: u64 = PAGE_SIZE,
+    file_icons: Vec<Picture> = [],
+    icon_preview: Picture = Picture { path: "", modified_ns: 0i64, id: ui.ImageId.none(), w: 0u32, h: 0u32 },
+    dragging: bool = false,
+    cur_x: f32 = 0.0,
+    settings_open: bool = false,
+    settings_file: str = "",
+    origin_x: f32 = 0.0,
+    origin_y: f32 = 0.0,
+    cur_y: f32 = 0.0,
+    /// A press on an item that may turn into drag-and-drop.
+    carrying: bool = false,
+    carried: bool = false,
+    drop_path: str = "",
+    cols: [f32; 4] = [360.0, 170.0, 130.0, 90.0],
+    col_drag: u64 = 4u64,
+    col_from_x: f32 = 0.0,
+    col_from_w: f32 = 0.0,
+    sidebar_w: f32 = 196.0,
+    preview_w: f32 = 300.0,
+    /// 0 = idle, 1 = sidebar divider, 2 = preview divider.
+    resizing: u8 = 0u8,
+    layout_file: str = "",
+    drag_x: f32 = 0.0,
+    drag_y: f32 = 0.0,
+    drag_base: Vec<str> = [],
     host: u64 = 0,
     loading: bool = false,
     thumbs: Vec<Picture> = [],
     preview: Vec<Picture> = [],
+    preview_animation: Vec<AnimatedFrame> = [],
+    preview_animation_path: str = "",
+    preview_animation_modified_ns: i64 = 0i64,
+    preview_animation_index: u64 = 0u64,
+    preview_animation_scheduled: bool = false,
     preview_text_path: str = "",
     preview_text: str = "",
     viewer_path: str = "",
     viewer: Vec<Picture> = [],
+    folder_sizes: Map<str, FolderSizeUiState> = Map.new(),
+    folder_size_poll_scheduled: bool = false,
+    folder_size_force_refresh: bool = false,
+}
+
+struct FolderSizeUiState {
+    job_id: i64,
+    state: str,
+    bytes: u64,
+    errors: u64,
 }
 
 priv fn next_tab_id(s: State) -> u64 {
@@ -220,7 +291,7 @@ priv fn cancel_file_dialog_for_context_change(mut s: State) {
 
 priv fn pointer_selection_gesture(mods: ui.Mods) -> SelectionGesture {
     if mods.shift { .Range }
-    else if mods.ctrl { .Toggle }
+    else if (mods.cmd || mods.ctrl) { .Toggle }
     else { .Replace }
 }
 
@@ -233,12 +304,250 @@ priv fn pointer_selection_reply(path: str, is_folder: bool, event: ui.InputEvent
     }
 }
 
+priv fn selected_name_reply(selected: bool, selection_count: u64, event: ui.InputEvent) -> ui.Reply<Msg> {
+    match event.kind {
+        .Down { button: .Left, clicks: 1 } if selected && selection_count == 1u64 && !event.mods.ctrl && !event.mods.shift => .Send(.RenameSelected),
+        _ => .Pass,
+    }
+}
+
+priv fn drag_target_valid(paths: Vec<str>, target: str) -> bool {
+    if target.is_empty() { return false }
+    for source in paths {
+        if !valid_destination(source, target) { return false }
+        let parent = std.path.parent_in(std.path.host_flavor(), source) catch { _ => "" }
+        if !parent.is_empty() && std.text.lower(std.path.normalize(parent)) == std.text.lower(std.path.normalize(target)) { return false }
+    }
+    true
+}
+
+priv fn finish_drag_drop(mut s: State, target: str) needs { std.sys.Fs } {
+    let paths = s.selection.paths.clone()
+    if paths.is_empty() || !drag_target_valid(paths, target) {
+        s.status = "Drop canceled. Choose a different destination folder."
+        return
+    }
+    let selection = FileSelection.new()
+    for path in paths { selection.add(path) }
+    let source_paths = selection.paths()
+    let result = move_selection(selection, target.clone())
+    if result.affected > 0u64 {
+        let moved: Vec<MovedPair> = []
+        for i in 0..result.affected {
+            moved.push(MovedPair { from: source_paths[i].clone(), to: std.path.join_in(std.path.host_flavor(), target, tab_label(source_paths[i])) })
+        }
+        push_undo(mut s, .Moves(moved))
+    }
+    reload(mut s)
+    report(mut s, result)
+    if result.affected > 0u64 { s.selection = SelectionState.new() }
+}
+
 priv fn background_reply(event: ui.InputEvent) -> ui.Reply<Msg> {
     match event.kind {
         .Down { button: .Left, .. } => .Send(.ClearSelection)
         .Down { button: .Right, .. } => .Send(.BackgroundMenu(event.rect.x + event.x, event.rect.y + event.y))
         _ => .Pass
     }
+}
+
+/// Drag-to-select. Attached to the scrolled content, so coordinates already include scrolling.
+priv fn drag_reply(columns: u64, event: ui.InputEvent) -> ui.Reply<Msg> {
+    // The results viewport owns an 8px horizontal and 4px vertical content inset.
+    let x = event.x - 8.0
+    let y = event.y - 4.0
+    match event.kind {
+        .Down { button: .Left, .. } => .Send(.DragStart(x, y, (event.mods.cmd || event.mods.ctrl)))
+        .Move => .Send(.DragOrigin(event.rect.x + 8.0, event.rect.y + 4.0, x, y, columns))
+        .Up { .. } => .Send(.DragEnd)
+        .Cancel => .Send(.DragEnd)
+        .Down { .. } => background_reply(event)
+        _ => .Pass
+    }
+}
+
+/// Items whose cell touches the rectangle between two content points.
+priv fn items_in_rect(s: State, ax: f32, ay: f32, bx: f32, by: f32, columns: u64) -> Vec<str> {
+    let left = if ax < bx { ax } else { bx }
+    let right = if ax < bx { bx } else { ax }
+    let top = if ay < by { ay } else { by }
+    let bottom = if ay < by { by } else { ay }
+    let height: f32 = match s.view_mode { .LargeIcons => 130.0, .Tiles => 68.0, _ => 30.0 }
+    let width = cell_width(s.view_mode)
+    let details = s.view_mode == ViewMode.Details
+    let paths = visible_paths(s)
+    let out: Vec<str> = []
+    let x = 0.0f32
+    let y = 0.0f32
+    let column = 0u64
+    for i in 0..paths.len() {
+        if i >= s.limit { break }
+        if top <= y + height && bottom >= y && left <= x + (if details { s.cols[0] + s.cols[1] + s.cols[2] + s.cols[3] + 48.0 } else { width }) && right >= x {
+            out.push(paths[i].clone())
+        }
+        column += 1u64
+        x += width + 6.0
+        if details || column >= columns {
+            column = 0u64
+            x = 0.0
+            y += height + 2.0
+        }
+    }
+    out
+}
+
+/// A thin bar that resizes the pane beside it. `Resize` carries the new pane width.
+priv fn draw_divider(s: State, mut v: ui.View<Msg>, key: str, sidebar: bool, total: f32) {
+    let st = v.style(ui.Style { bg: .Some(hex(theme_color(s, BORDER))), hover_bg: .Some(hex(theme_color(s, ACCENT))) })
+    v.col(key, ui.Box { w: .Fixed(5.0), h: .Fill, style: st }) { mut v =>
+        v.spacer("grip", .Fill, .Fill)
+    }
+    v.on_input(|move event| {
+        let at = event.rect.x + event.x
+        match event.kind {
+            .Down { button: .Left, .. } => .Send(.ResizeStart(sidebar))
+            .Move => .Send(.Resize(if sidebar { at } else { total - at }))
+            .Up { .. } => .Send(.ResizeEnd)
+            .Cancel => .Send(.ResizeEnd)
+            .Leave => .Send(.DividerLeave)
+            _ => .Pass
+        }
+    })
+}
+
+priv fn accent_color(index: u64) -> u32 {
+    match index { 1u64 => 0x9b6cffu32, 2u64 => 0x2fbf71u32, 3u64 => 0xf08a3cu32, _ => ACCENT }
+}
+
+priv fn selected_color(index: u64) -> u32 {
+    match index { 1u64 => 0x39285eu32, 2u64 => 0x184630u32, 3u64 => 0x573417u32, _ => SELECTED }
+}
+
+struct Palette {
+    bg: u32, surface: u32, raised: u32, hover: u32, border: u32,
+    ink: u32, muted: u32, accent: u32, selected: u32, danger: u32,
+}
+
+priv fn accent_rgb(accent: str) -> u32 {
+    match accent { "purple" => 0xa78bfa, "teal" => 0x2dd4bf, _ => ACCENT }
+}
+
+priv fn palette(s: State) -> Palette {
+    let light = s.settings.background == "light"
+    let black = s.settings.background == "true_black"
+    let high = s.settings.contrast == "high"
+    let soft = s.settings.foreground == "soft"
+    if light {
+        Palette { bg: 0xf5f6f8, surface: 0xffffff, raised: 0xe9edf2, hover: 0xdfe5ec, border: if high { 0x9ca7b5 } else { 0xd4dae2 }, ink: if soft { 0x596273 } else { 0x202630 }, muted: if high { 0x485363 } else { 0x778292 }, accent: accent_rgb(s.settings.accent), selected: 0xdce9ff, danger: 0xc43d52 }
+    } else if black {
+        Palette { bg: 0x050505, surface: 0x0b0b0b, raised: 0x141414, hover: 0x1d1d1d, border: if high { 0x555555 } else { 0x292929 }, ink: if soft { 0xaaaaaa } else { 0xd7d7d7 }, muted: if high { 0xaaaaaa } else { 0x777777 }, accent: accent_rgb(s.settings.accent), selected: 0x17202b, danger: 0xff7777 }
+    } else {
+        Palette { bg: 0x16171b, surface: 0x1e2026, raised: 0x282b33, hover: 0x2f333d, border: if high { 0x656c7a } else { 0x343843 }, ink: if soft { 0xb9bec9 } else { 0xeceef3 }, muted: if high { 0xb4bdcb } else { 0x9aa1b1 }, accent: accent_rgb(s.settings.accent), selected: 0x1f3a66, danger: 0xff6b6b }
+    }
+}
+
+priv fn theme_color(s: State, base: u32) -> u32 {
+    let p = palette(s)
+    if base == BG { p.bg } else if base == SURFACE { p.surface } else if base == RAISED { p.raised }
+    else if base == HOVER { p.hover } else if base == BORDER { p.border } else if base == INK { p.ink }
+    else if base == MUTED { p.muted } else if base == ACCENT { p.accent } else if base == SELECTED { p.selected }
+    else if base == DANGER { p.danger } else { base }
+}
+
+priv fn persist_preferences(mut s: State) needs { std.sys.Fs } {
+    s.settings.view_mode = s.view_mode
+    s.settings.show_hidden = s.show_hidden
+    s.settings.show_preview = s.show_preview
+    if !save_settings(s.settings_file, s.settings) { s.error = "Settings could not be saved." }
+}
+
+priv fn draw_settings(s: State, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: .Some(hex(theme_color(s, BG))), pad: ui.Insets.all(28.0) })
+    let title = strong_style(s, mut v, 18.0)
+    let muted = text_style(s, mut v, 12.0, MUTED)
+    let choice = v.style(ui.Style { bg: .Some(hex(theme_color(s, RAISED))), hover_bg: .Some(hex(theme_color(s, HOVER))), color: .Some(hex(theme_color(s, INK))), radius: 6.0, pad: ui.Insets.xy(10.0, 7.0) })
+    v.col("settings-page", ui.Box { w: .Fill, h: .Fill, gap: 18.0, style: panel }) { mut v =>
+        v.row("settings-heading", ui.Box { h: .Fixed(42.0), align: .Center, gap: 14.0 }) { mut v =>
+            icon_button(s, mut v, s.file_icons, "settings-back", .Back, "Back to files", true, .CloseSettings)
+            v.text("title", "Settings", title)
+        }
+        v.scroll("settings-scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets { left: 18.0, top: 8.0, right: 18.0, bottom: 18.0 } }) { mut v =>
+            v.text("appearance-label", "Appearance", muted)
+            v.row("appearance-presets", ui.Box { h: .Fixed(38.0), gap: 8.0 }) { mut v =>
+                for mode in ["light", "dark", "true_black"] {
+                    let label = if mode == "true_black" { "True black" } else if mode == "light" { "Light" } else { "Dark" }
+                    v.row(mode, ui.Box { h: .Fixed(34.0), w: .Fixed(112.0), align: .Center, justify: .Center, style: choice }) { mut v =>
+                        v.on_click(.SetAppearanceMode(mode.clone()))
+                        v.text("label", if s.settings.appearance_mode == mode { "✓ ${label}" } else { label }, ui.StyleId.none())
+                    }
+                }
+            }
+            v.text("palette-label", "Palette controls (independent after choosing a preset)", muted)
+            v.row("accent-options", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center }) { mut v =>
+                v.text("label", "Accent", muted)
+                for value in ["blue", "purple", "teal"] {
+                    v.row(value, ui.Box { h: .Fixed(32.0), w: .Fixed(88.0), align: .Center, justify: .Center, style: choice }) { mut v =>
+                        v.on_click(.SetAccentColor(value.clone()))
+                        v.text("label", if s.settings.accent == value { "✓ ${value}" } else { value }, ui.StyleId.none())
+                    }
+                }
+            }
+            v.row("background-options", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center }) { mut v =>
+                v.text("label", "Background", muted)
+                for value in ["light", "dark", "true_black"] {
+                    let label = if value == "true_black" { "True black" } else { value }
+                    v.row(value, ui.Box { h: .Fixed(32.0), w: .Fixed(98.0), align: .Center, justify: .Center, style: choice }) { mut v =>
+                        v.on_click(.SetBackgroundColor(value.clone()))
+                        v.text("label", if s.settings.background == value { "✓ ${label}" } else { label }, ui.StyleId.none())
+                    }
+                }
+            }
+            v.row("foreground-options", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center }) { mut v =>
+                v.text("label", "Foreground", muted)
+                for value in ["bright", "soft"] {
+                    v.row(value, ui.Box { h: .Fixed(32.0), w: .Fixed(98.0), align: .Center, justify: .Center, style: choice }) { mut v =>
+                        v.on_click(.SetForegroundColor(value.clone()))
+                        v.text("label", if s.settings.foreground == value { "✓ ${value}" } else { value }, ui.StyleId.none())
+                    }
+                }
+            }
+            v.row("contrast-options", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center }) { mut v =>
+                v.text("label", "Contrast", muted)
+                for value in ["normal", "high"] {
+                    v.row(value, ui.Box { h: .Fixed(32.0), w: .Fixed(98.0), align: .Center, justify: .Center, style: choice }) { mut v =>
+                        v.on_click(.SetContrastColor(value.clone()))
+                        v.text("label", if s.settings.contrast == value { "✓ ${value}" } else { value }, ui.StyleId.none())
+                    }
+                }
+            }
+            v.text("layout-label", "File browsing", muted)
+            icon_button(s, mut v, s.file_icons, "view", view_glyph(s.view_mode), "Default view: ${view_mode_label(s.view_mode)}", true, .CycleView)
+            icon_button(s, mut v, s.file_icons, "hidden", .Eye, if s.show_hidden { "Hidden files: shown" } else { "Hidden files: hidden" }, true, .ToggleHidden)
+            icon_button(s, mut v, s.file_icons, "preview", .Panel, if s.show_preview { "Preview pane: on" } else { "Preview pane: off" }, true, .TogglePreview)
+            v.text("icon-label", "App icon", muted)
+            v.row("icon-preview-row", ui.Box { h: .Fixed(116.0), gap: 18.0, align: .Center }) { mut v =>
+                if !s.icon_preview.id.is_none() {
+                    v.image("icon-preview-artwork", ui.Size { w: 104.0, h: 104.0 }, s.icon_preview.id)
+                } else {
+                    v.spacer("icon-preview-placeholder", .Fixed(104.0), .Fixed(104.0))
+                }
+                v.col("icon-preview-description", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    v.text("icon-preview-name", "${appearance_icon_variant(s.settings.appearance_mode)} · ${if s.settings.icon_transparent { "transparent" } else { "opaque" }}", title)
+                    v.text("icon-preview-help", "Preview of the packaged app artwork.", muted)
+                }
+            }
+            v.row("icon-transparency", ui.Box { h: .Fixed(34.0), gap: 8.0, align: .Center, style: choice }) { mut v =>
+                v.on_click(.SetIconTransparent(!s.settings.icon_transparent))
+                v.text("label", if s.settings.icon_transparent { "✓ Transparent icon background" } else { "Opaque icon background" }, ui.StyleId.none())
+            }
+            v.text("icon-note", "The preview updates with these preferences. Windows taskbar and executable icons cannot be changed at runtime; they require repackaging.", muted)
+            v.text("about", "Crippled · Settings are saved in %LOCALAPPDATA%\\Crippled\\settings.txt", muted)
+        }
+    }
+}
+
+priv fn pane_width(wanted: f32) -> f32 {
+    if wanted < 140.0 { 140.0 } else if wanted > 520.0 { 520.0 } else { wanted }
 }
 
 priv fn enter_key_message(s: State) -> Option<Msg> {
@@ -251,7 +560,9 @@ priv fn enter_key_message(s: State) -> Option<Msg> {
 }
 
 priv fn escape_key_message(s: State) -> Option<Msg> {
-    if !s.viewer_path.is_empty() { .Some(.CloseViewer) }
+    if s.settings_open { .Some(.CloseSettings) }
+    else if !s.viewer_path.is_empty() { .Some(.CloseViewer) }
+    else if s.carrying { .Some(.CancelDrag) }
     else if s.context_menu.open { .Some(.ContextMenuClose) }
     else if s.file_dialog.kind != .Closed || !s.confirm_delete.is_empty() { .Some(.CancelFileOperation) }
     else if !s.selection.paths.is_empty() { .Some(.ClearSelection) }
@@ -317,7 +628,29 @@ priv fn sync_tab(mut s: State) {
 }
 
 /// Shows the folder now in `current_path` with a clean view.
-priv fn show_folder(mut s: State) needs { std.sys.Fs } {
+priv fn load_shortcut_icons(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost } {
+    if s.host == 0u64 { return }
+    let data = std.sys.Env.var("LOCALAPPDATA") ?? return
+    let folder = std.path.join_in(std.path.host_flavor(), data, "Crippled\\shortcut-icons")
+    let _ = std.sys.Fs.create_dir(folder) catch { _ => () }
+    for i in 0..s.entries.len() {
+        if extension_of(s.entries[i].name) != "lnk" { continue }
+        let source = s.entries[i].path.clone()
+        let exists = false
+        for j in 0..s.file_icons.len() { if s.file_icons[j].path == source { exists = true } }
+        if exists { continue }
+        let output = std.path.join_in(std.path.host_flavor(), folder, "shortcut-${i}.png")
+        if run_powershell(shortcut_icon_script(source.clone(), output.clone())) {
+            let picture = load_picture(s.host, output, 0i64, 0u64, 64u32)
+            if !picture.id.is_none() {
+                picture.path = source
+                s.file_icons.push(picture)
+            }
+        }
+    }
+}
+
+priv fn show_folder(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost } {
     cancel_file_dialog_for_context_change(mut s)
     s.address_input = s.current_path.clone()
     s.address_editing = false
@@ -326,11 +659,14 @@ priv fn show_folder(mut s: State) needs { std.sys.Fs } {
     s.viewer_path = ""
     s.selection = SelectionState.new()
     s.limit = PAGE_SIZE
+    s.folder_sizes = Map.new()
+    s.folder_size_force_refresh = false
     sync_tab(mut s)
     reload(mut s)
+    load_shortcut_icons(mut s)
 }
 
-priv fn go(mut s: State, path: str) needs { std.sys.Fs } {
+priv fn go(mut s: State, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost } {
     if path.is_empty() { return }
     s.history.visit(s.current_path.clone(), path.clone())
     s.current_path = path.clone()
@@ -351,6 +687,23 @@ priv fn drop_pictures(host: u64, list: Vec<Picture>) needs { ui.WindowHost } {
     for i in 0..list.len() { release_picture(host, list[i]) }
 }
 
+/// Replace the Settings artwork and release the previous host image immediately.
+priv fn refresh_icon_preview(mut s: State) needs { std.sys.Fs, std.sys.Env, ui.WindowHost } {
+    release_picture(s.host, s.icon_preview)
+    let relative = icon_preview_asset_path(s.settings.appearance_mode, s.settings.icon_transparent)
+    let data = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    let installed = if data.is_empty() { "" } else { std.path.join_in(std.path.host_flavor(), data, "Crippled/${relative}") }
+    let preview = if !installed.is_empty() { load_picture(s.host, installed, 0i64, 0u64, 256u32) }
+        else { Picture { path: "", modified_ns: 0i64, id: ui.ImageId.none(), w: 0u32, h: 0u32 } }
+    if preview.id.is_none() { preview = load_picture(s.host, relative.clone(), 0i64, 0u64, 256u32) }
+    if preview.id.is_none() { preview = load_picture(s.host, "assets/${relative}", 0i64, 0u64, 256u32) }
+    s.icon_preview = preview
+}
+
+priv fn drop_animation(host: u64, frames: Vec<AnimatedFrame>) needs { ui.WindowHost } {
+    release_animated_frames(host, frames)
+}
+
 priv enum Job {
     Idle,
     Viewer(explorer_core.DirectoryEntry),
@@ -369,8 +722,10 @@ priv fn next_job(s: State) -> Job {
     }
     if s.show_preview && !s.selection.anchor_path.is_empty() {
         if find_item(s, s.selection.anchor_path) is .Some(item) {
-            if item.kind != 2u8 && decodable_image(item.name) && cached(s.preview, item.path, item.modified_ns) is .None {
-                return .Preview(item)
+            if item.kind != 2u8 && decodable_image(item.name) {
+                if animated_image(item.name) {
+                    if s.preview_animation_path != item.path || s.preview_animation_modified_ns != item.modified_ns { return .Preview(item) }
+                } else if cached(s.preview, item.path, item.modified_ns) is .None { return .Preview(item) }
             }
         }
     }
@@ -392,8 +747,25 @@ priv fn run_job(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
             s.viewer = [load_picture(s.host, item.path, item.modified_ns, item.size, VIEWER_EDGE)]
         },
         .Preview(item) => {
-            drop_pictures(s.host, s.preview)
-            s.preview = [load_picture(s.host, item.path, item.modified_ns, item.size, PREVIEW_EDGE)]
+            if animated_image(item.name) {
+                drop_pictures(s.host, s.preview)
+                s.preview = []
+                drop_animation(s.host, s.preview_animation)
+                s.preview_animation = load_gif_frames(s.host, item.path, item.size, PREVIEW_EDGE)
+                s.preview_animation_path = item.path.clone()
+                s.preview_animation_modified_ns = item.modified_ns
+                s.preview_animation_index = 0u64
+                s.preview_animation_scheduled = false
+            } else {
+                drop_animation(s.host, s.preview_animation)
+                s.preview_animation = []
+                s.preview_animation_path = ""
+                s.preview_animation_modified_ns = 0i64
+                s.preview_animation_index = 0u64
+                s.preview_animation_scheduled = false
+                drop_pictures(s.host, s.preview)
+                s.preview = [load_picture(s.host, item.path, item.modified_ns, item.size, PREVIEW_EDGE)]
+            }
         },
         .Thumb(item) => {
             if s.thumbs.len() >= THUMB_CACHE {
@@ -405,15 +777,35 @@ priv fn run_job(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
     }
 }
 
-priv fn refresh_preview_text(mut s: State) needs { std.sys.Fs } {
+priv fn refresh_preview_text(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
     let path = s.selection.anchor_path.clone()
+    if !s.show_preview {
+        if !s.preview_animation.is_empty() { drop_animation(s.host, s.preview_animation) }
+        s.preview_animation = []
+        s.preview_animation_path = ""
+        s.preview_animation_modified_ns = 0i64
+        s.preview_animation_index = 0u64
+        s.preview_animation_scheduled = false
+        s.preview_text_path = ""
+        s.preview_text = ""
+        return
+    }
     if path == s.preview_text_path { return }
+    if path != s.preview_animation_path {
+        if !s.preview_animation.is_empty() { drop_animation(s.host, s.preview_animation) }
+        s.preview_animation = []
+        s.preview_animation_path = ""
+        s.preview_animation_modified_ns = 0i64
+        s.preview_animation_index = 0u64
+        s.preview_animation_scheduled = false
+    }
     s.preview_text_path = path.clone()
     s.preview_text = ""
-    if path.is_empty() || !s.show_preview { return }
+    if path.is_empty() { return }
     if find_item(s, path) is .Some(item) {
         let category = file_category(item.name, item.kind)
-        if category == .Text || category == .Code { s.preview_text = load_text(path, item.size) }
+        if text_preview_supported(item.name) { s.preview_text = load_text(path, item.size) }
+        else if category == .Audio || category == .Video { s.preview_text = media_preview_fallback(item.name) }
     }
 }
 
@@ -467,12 +859,12 @@ const DANGER: u32 = 0xff6b6bu32
 
 priv fn hex(value: u32) -> ui.Color { ui.Color.from_rgb(value, 1.0) }
 
-priv fn text_style(mut v: ui.View<Msg>, size: f32, color: u32) -> ui.StyleId {
-    v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_REGULAR), color: .Some(hex(color)), text_trim: .Cap })
+priv fn text_style(s: State, mut v: ui.View<Msg>, size: f32, color: u32) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_REGULAR), color: .Some(hex(theme_color(s, color))), text_trim: .Cap })
 }
 
-priv fn strong_style(mut v: ui.View<Msg>, size: f32) -> ui.StyleId {
-    v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_SEMIBOLD), color: .Some(hex(INK)), text_trim: .Cap })
+priv fn strong_style(s: State, mut v: ui.View<Msg>, size: f32) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_SEMIBOLD), color: .Some(hex(theme_color(s, INK))), text_trim: .Cap })
 }
 
 /// Shortens long names in the middle, keeping the end (and so the extension).
@@ -495,63 +887,70 @@ pub fn shorten(name: str, limit: u64) -> str {
     "${name[0..first]}…${name[last..name.len()]}"
 }
 
-priv fn icon_button(mut v: ui.View<Msg>, key: str, glyph: Glyph, label: str, enabled: bool, move msg: Msg) {
-    let ink = if enabled { if glyph is .Delete { DANGER } else { INK } } else { 0x565c6au32 }
-    let st = v.style(ui.Style { color: .Some(hex(ink)), font: ui.Font.sized(12.0, ui.FACE_REGULAR), hover_bg: .Some(if enabled { hex(HOVER) } else { ui.Color.clear() }), radius: 6.0, pad: ui.Insets.xy(8.0, 6.0), text_trim: .Cap })
+priv fn icon_button(s: State, mut v: ui.View<Msg>, icons: Vec<Picture>, key: str, glyph: Glyph, label: str, enabled: bool, move msg: Msg) {
+    let ink = if enabled { if glyph is .Delete { theme_color(s, DANGER) } else { theme_color(s, INK) } } else { 0x565c6au32 }
+    let st = v.style(ui.Style { color: .Some(hex(ink)), font: ui.Font.sized(12.0, ui.FACE_REGULAR), hover_bg: .Some(if enabled { hex(theme_color(s, HOVER)) } else { ui.Color.clear() }), radius: 6.0, pad: ui.Insets.xy(8.0, 3.0), text_trim: .Cap })
     v.row(key, ui.Box { w: .Hug, h: .Fixed(30.0), gap: 6.0, align: .Center, justify: .Center, style: st }) { mut v =>
         if enabled { v.on_click(move msg) }
-        glyph_icon(mut v, "glyph", glyph, hex(ink))
+        glyph_icon(mut v, icons, "glyph", glyph, ink)
         if !label.is_empty() { v.text("label", label, ui.StyleId.none()) }
     }
 }
 
-priv fn nav_item(mut v: ui.View<Msg>, key: str, glyph: Glyph, label: str, selected: bool, move msg: Msg) {
-    let st = v.style(ui.Style { bg: .Some(if selected { hex(SELECTED) } else { ui.Color.clear() }), hover_bg: .Some(if selected { hex(SELECTED) } else { hex(HOVER) }), color: .Some(hex(INK)), font: ui.Font.sized(12.5, ui.FACE_REGULAR), pad: ui.Insets.xy(10.0, 4.0), radius: 6.0, text_trim: .Cap })
+priv fn nav_item(s: State, mut v: ui.View<Msg>, key: str, glyph: Glyph, label: str, selected: bool, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(if selected { hex(theme_color(s, SELECTED)) } else { ui.Color.clear() }), hover_bg: .Some(if selected { hex(theme_color(s, SELECTED)) } else { hex(theme_color(s, HOVER)) }), color: .Some(hex(theme_color(s, INK))), font: ui.Font.sized(12.5, ui.FACE_REGULAR), pad: ui.Insets.xy(10.0, 4.0), radius: 6.0, text_trim: .Cap })
     v.row(key, ui.Box { w: .Fill, h: .Fixed(30.0), gap: 10.0, align: .Center, style: st }) { mut v =>
         v.on_click(move msg)
-        glyph_icon(mut v, "glyph", glyph, hex(if selected { ACCENT } else { MUTED }))
+        glyph_icon(mut v, s.file_icons, "glyph", glyph, if selected { theme_color(s, ACCENT) } else { theme_color(s, MUTED) })
         v.text("label", shorten(label, 20u64), ui.StyleId.none())
     }
 }
 
-priv fn section(mut v: ui.View<Msg>, key: str, label: str) {
-    let st = text_style(mut v, 10.5, MUTED)
+priv fn section(s: State, mut v: ui.View<Msg>, key: str, label: str) {
+    let st = text_style(s, mut v, 10.5, MUTED)
     v.row(key, ui.Box { h: .Fixed(28.0), align: .End, pad: ui.Insets.xy(10.0, 4.0) }) { mut v =>
         v.text("label", label, st)
     }
 }
 
 priv fn draw_tabs(s: State, mut v: ui.View<Msg>) {
-    let bar = v.style(ui.Style { bg: .Some(hex(BG)) })
-    let label = text_style(mut v, 12.0, INK)
-    let dim = text_style(mut v, 12.0, MUTED)
-    v.row("tabs", ui.Box { h: .Fixed(40.0), align: .End, gap: 4.0, pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 0.0 }, style: bar }) { mut v =>
+    let bar = v.style(ui.Style { bg: .Some(hex(theme_color(s, BG))) })
+    let label = text_style(s, mut v, 12.0, INK)
+    let dim = text_style(s, mut v, 12.0, MUTED)
+    v.row("tabs", ui.Box { h: .Fixed(46.0), align: .End, gap: 5.0, pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 6.0 }, style: bar }) { mut v =>
         for i in 0..s.tabs.len() {
             let active = s.tabs[i].id == s.active_tab
-            let st = v.style(ui.Style { bg: .Some(hex(if active { SURFACE } else { BG })), hover_bg: .Some(hex(if active { SURFACE } else { HOVER })), radius: 8.0, pad: ui.Insets.xy(12.0, 4.0) })
-            v.row_ix(i, ui.Box { w: .Fixed(180.0), h: .Fixed(34.0), gap: 8.0, align: .Center, style: st }) { mut v =>
+            let st = v.style(ui.Style { bg: .Some(hex(if active { SURFACE } else { BG })), hover_bg: .Some(hex(if active { SURFACE } else { HOVER })), radius: 7.0, pad: ui.Insets.xy(10.0, 3.0) })
+            v.row_ix(i, ui.Box { w: .Fixed(180.0), h: .Fixed(32.0), gap: 8.0, align: .Center, style: st }) { mut v =>
                 v.on_click(.SwitchTab(s.tabs[i].id))
-                file_icon(mut v, "icon", .Folder, 16.0)
+                v.on_input(|move event| match event.kind {
+                    .Down { button: .Left, .. } => .Send(.TabDragStart(s.tabs[i].id)),
+                    .Move => .Send(.TabDragOver(s.tabs[i].id)),
+                    .Up { .. } => .Send(.TabDragEnd),
+                    .Cancel => .Send(.TabDragEnd),
+                    _ => .Pass,
+                })
+                file_icon(mut v, s.file_icons, "icon", .Folder, 16.0)
                 v.text("select-tab", shorten(s.tabs[i].label, 18u64), if active { label } else { dim })
                 v.space()
-                if s.tabs.len() > 1 { icon_button(mut v, "close-tab", .Close, "", true, .CloseTab(s.tabs[i].id)) }
+                if s.tabs.len() > 1 { icon_button(s, mut v, s.file_icons, "close-tab", .Close, "", true, .CloseTab(s.tabs[i].id)) }
             }
         }
-        icon_button(mut v, "new-tab", .Plus, "", true, .NewTab)
+        icon_button(s, mut v, s.file_icons, "new-tab", .Plus, "", true, .NewTab)
         v.space()
     }
 }
 
 priv fn draw_navigation(s: State, mut v: ui.View<Msg>) {
-    let bar = v.style(ui.Style { bg: .Some(hex(SURFACE)) })
-    let field = v.style(ui.Style { bg: .Some(hex(BG)), color: .Some(hex(INK)), border_w: 1.0, border: .Some(hex(BORDER)), radius: 8.0, pad: ui.Insets.xy(10.0, 4.0) })
-    let crumb = v.style(ui.Style { color: .Some(hex(INK)), font: ui.Font.sized(12.0, ui.FACE_REGULAR), hover_bg: .Some(hex(HOVER)), radius: 5.0, pad: ui.Insets.xy(7.0, 4.0), text_trim: .Cap })
-    let muted = text_style(mut v, 12.0, MUTED)
-    v.row("navigation", ui.Box { h: .Fixed(46.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0, 6.0), style: bar }) { mut v =>
-        icon_button(mut v, "back", .Back, "", !s.history.back.is_empty(), .Back)
-        icon_button(mut v, "forward", .Forward, "", !s.history.forward.is_empty(), .Forward)
-        icon_button(mut v, "up", .Up, "", up_target(s.current_path) is .Some, .Up)
-        icon_button(mut v, "refresh", .Refresh, "", true, .Refresh)
+    let bar = v.style(ui.Style { bg: .Some(hex(theme_color(s, SURFACE))) })
+    let field = v.style(ui.Style { bg: .Some(hex(theme_color(s, BG))), color: .Some(hex(theme_color(s, INK))), border_w: 1.0, border: .Some(hex(theme_color(s, BORDER))), radius: 8.0, pad: ui.Insets.xy(10.0, 4.0) })
+    let crumb = v.style(ui.Style { color: .Some(hex(theme_color(s, INK))), font: ui.Font.sized(12.0, ui.FACE_REGULAR), hover_bg: .Some(hex(theme_color(s, HOVER))), radius: 5.0, pad: ui.Insets.xy(7.0, 4.0), text_trim: .Cap })
+    let muted = text_style(s, mut v, 12.0, MUTED)
+    v.row("navigation", ui.Box { h: .Fixed(44.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(10.0, 5.0), style: bar }) { mut v =>
+        icon_button(s, mut v, s.file_icons, "back", .Back, "", !s.history.back.is_empty(), .Back)
+        icon_button(s, mut v, s.file_icons, "forward", .Forward, "", !s.history.forward.is_empty(), .Forward)
+        icon_button(s, mut v, s.file_icons, "up", .Up, "", up_target(s.current_path) is .Some, .Up)
+        icon_button(s, mut v, s.file_icons, "refresh", .Refresh, "", true, .Refresh)
         if s.address_editing {
             v.field("current-path", "Enter folder path", s.address_input, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: field }, { move value => .PathChanged(move value) })
             v.on_key(.Enter, ui.Mods {}, .Browse)
@@ -575,31 +974,30 @@ priv fn draw_navigation(s: State, mut v: ui.View<Msg>) {
                 v.row("edit", ui.Box { w: .Fill, h: .Fill }) { mut v => v.on_click(.ToggleAddressEdit) }
             }
         }
-        v.field("query", "Filter here, Enter searches index", s.query, ui.FieldSpec { w: .Fixed(260.0), h: .Fixed(32.0), style: field }, { move value => .QueryChanged(move value) })
+        v.field("query", "Search", s.query, ui.FieldSpec { w: .Fixed(260.0), h: .Fixed(32.0), style: field }, { move value => .QueryChanged(move value) })
         v.on_key(.Enter, ui.Mods {}, .Search)
     }
 }
 
 priv fn draw_commands(s: State, mut v: ui.View<Msg>, compact: bool) {
-    let bar = v.style(ui.Style { bg: .Some(hex(SURFACE)), border_w: 1.0, border: .Some(hex(BORDER)) })
+    let bar = v.style(ui.Style { bg: .Some(hex(theme_color(s, SURFACE))), border_w: 1.0, border: .Some(hex(theme_color(s, BORDER))) })
     let some = !s.selection.paths.is_empty()
     let one = s.selection.paths.len() == 1u64
     let here = s.current_path != THIS_PC
-    v.row("commands", ui.Box { h: .Fixed(42.0), align: .Center, gap: 2.0, pad: ui.Insets.xy(10.0, 4.0), style: bar }) { mut v =>
-        icon_button(mut v, "new-folder", .NewFolder, if compact { "" } else { "New folder" }, here, .CreateFolder)
-        icon_button(mut v, "new-file", .NewFile, if compact { "" } else { "New file" }, here, .CreateFile)
+    v.row("commands", ui.Box { h: .Fixed(42.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0, 5.0), style: bar }) { mut v =>
+        icon_button(s, mut v, s.file_icons, "new-folder", .NewFolder, if compact { "" } else { "New folder" }, here, .CreateFolder)
+        icon_button(s, mut v, s.file_icons, "new-file", .NewFile, if compact { "" } else { "New file" }, here, .CreateFile)
         v.spacer("gap-a", .Fixed(10.0), .Fixed(1.0))
-        icon_button(mut v, "cut", .Cut, "", some, .ClipboardCut)
-        icon_button(mut v, "copy", .Copy, "", some, .ClipboardCopy)
-        icon_button(mut v, "paste", .Paste, "", here && !s.clipboard.paths.is_empty(), .Paste)
-        icon_button(mut v, "rename", .Rename, "", one, .RenameSelected)
-        icon_button(mut v, "delete", .Delete, "", some, .Delete)
+        icon_button(s, mut v, s.file_icons, "cut", .Cut, "", some, .ClipboardCut)
+        icon_button(s, mut v, s.file_icons, "copy", .Copy, "", some, .ClipboardCopy)
+        icon_button(s, mut v, s.file_icons, "paste", .Paste, "", here && !s.clipboard.paths.is_empty(), .Paste)
+        icon_button(s, mut v, s.file_icons, "rename", .Rename, "", one, .RenameSelected)
+        icon_button(s, mut v, s.file_icons, "delete", .Delete, "", some, .Delete)
         v.space()
-        icon_button(mut v, "sort", .Sort, if compact { "" } else { sort_key_label(s.sort_key) }, true, .CycleSort)
-        icon_button(mut v, "view", view_glyph(s.view_mode), if compact { "" } else { view_mode_label(s.view_mode) }, true, .CycleView)
-        icon_button(mut v, "hidden", .Eye, if s.show_hidden { "Hidden: on" } else if compact { "" } else { "Hidden: off" }, true, .ToggleHidden)
-        icon_button(mut v, "preview", .Panel, "", true, .TogglePreview)
-        icon_button(mut v, "index", .Search, if compact { "" } else { "Index" }, here, .IndexRoot)
+        icon_button(s, mut v, s.file_icons, "sort", .Sort, if compact { "" } else { sort_key_label(s.sort_key) }, true, .CycleSort)
+        icon_button(s, mut v, s.file_icons, "view", view_glyph(s.view_mode), if compact { "" } else { view_mode_label(s.view_mode) }, true, .CycleView)
+        icon_button(s, mut v, s.file_icons, "hidden", .Eye, if s.show_hidden { "Hidden: on" } else if compact { "" } else { "Hidden: off" }, true, .ToggleHidden)
+        icon_button(s, mut v, s.file_icons, "index", .Search, if compact { "" } else { "Index" }, here, .IndexRoot)
     }
 }
 
@@ -616,28 +1014,28 @@ priv fn view_glyph(mode: ViewMode) -> Glyph {
 }
 
 priv fn draw_sidebar(s: State, mut v: ui.View<Msg>) {
-    let side = v.style(ui.Style { bg: .Some(hex(SURFACE)) })
-    v.scroll("sidebar", ui.Box { w: .Fixed(196.0), h: .Fill, gap: 2.0, pad: ui.Insets.xy(8.0, 8.0), style: side }) { mut v =>
-        nav_item(mut v, "nav-home", .Home, "Home", s.current_path == s.home_path, .Home)
-        if !s.quick_desktop.is_empty() { nav_item(mut v, "nav-desktop", .Panel, "Desktop", s.current_path == s.quick_desktop, .Navigate(s.quick_desktop.clone())) }
-        if !s.quick_downloads.is_empty() { nav_item(mut v, "nav-downloads", .Paste, "Downloads", s.current_path == s.quick_downloads, .Navigate(s.quick_downloads.clone())) }
-        if !s.quick_documents.is_empty() { nav_item(mut v, "nav-documents", .Details, "Documents", s.current_path == s.quick_documents, .Navigate(s.quick_documents.clone())) }
-        if !s.quick_pictures.is_empty() { nav_item(mut v, "nav-pictures", .Grid, "Pictures", s.current_path == s.quick_pictures, .Navigate(s.quick_pictures.clone())) }
-        if !s.quick_music.is_empty() { nav_item(mut v, "nav-music", .List, "Music", s.current_path == s.quick_music, .Navigate(s.quick_music.clone())) }
-        if !s.quick_videos.is_empty() { nav_item(mut v, "nav-videos", .Forward, "Videos", s.current_path == s.quick_videos, .Navigate(s.quick_videos.clone())) }
+    let side = v.style(ui.Style { bg: .Some(hex(theme_color(s, SURFACE))) })
+    v.scroll("sidebar", ui.Box { w: .Fixed(s.sidebar_w), h: .Fill, gap: 2.0, pad: ui.Insets.xy(8.0, 8.0), style: side }) { mut v =>
+        nav_item(s, mut v, "nav-home", .Home, "Home", s.current_path == s.home_path, .Home)
+        if !s.quick_desktop.is_empty() { nav_item(s, mut v, "nav-desktop", .Desktop, "Desktop", s.current_path == s.quick_desktop, .Navigate(s.quick_desktop.clone())) }
+        if !s.quick_downloads.is_empty() { nav_item(s, mut v, "nav-downloads", .Downloads, "Downloads", s.current_path == s.quick_downloads, .Navigate(s.quick_downloads.clone())) }
+        if !s.quick_documents.is_empty() { nav_item(s, mut v, "nav-documents", .Documents, "Documents", s.current_path == s.quick_documents, .Navigate(s.quick_documents.clone())) }
+        if !s.quick_pictures.is_empty() { nav_item(s, mut v, "nav-pictures", .Pictures, "Pictures", s.current_path == s.quick_pictures, .Navigate(s.quick_pictures.clone())) }
+        if !s.quick_music.is_empty() { nav_item(s, mut v, "nav-music", .Music, "Music", s.current_path == s.quick_music, .Navigate(s.quick_music.clone())) }
+        if !s.quick_videos.is_empty() { nav_item(s, mut v, "nav-videos", .Videos, "Videos", s.current_path == s.quick_videos, .Navigate(s.quick_videos.clone())) }
         if !s.pins.is_empty() {
-            section(mut v, "pinned", "PINNED")
+            section(s, mut v, "pinned", "PINNED")
             for i in 0..s.pins.len() {
                 v.row_ix(i, ui.Box {}) { mut v =>
-                    nav_item(mut v, "pin", .Pin, tab_label(s.pins[i]), s.current_path == s.pins[i], .Navigate(s.pins[i].clone()))
+                    nav_item(s, mut v, "pin", .Pin, tab_label(s.pins[i]), s.current_path == s.pins[i], .Navigate(s.pins[i].clone()))
                 }
             }
         }
-        section(mut v, "drives-title", "DEVICES")
-        nav_item(mut v, "nav-this-pc", .Drive, "This PC", s.current_path == THIS_PC, .Navigate(THIS_PC))
+        section(s, mut v, "drives-title", "DEVICES")
+        nav_item(s, mut v, "nav-this-pc", .Drive, "This PC", s.current_path == THIS_PC, .Navigate(THIS_PC))
         for i in 0..s.drives.len() {
             v.row_ix(i, ui.Box {}) { mut v =>
-                nav_item(mut v, "drive", .Drive, s.drives[i], s.current_path == s.drives[i], .Navigate(s.drives[i].clone()))
+                nav_item(s, mut v, "drive", .Drive, s.drives[i], s.current_path == s.drives[i], .Navigate(s.drives[i].clone()))
             }
         }
     }
@@ -658,23 +1056,29 @@ priv fn item_art(s: State, mut v: ui.View<Msg>, item: explorer_core.DirectoryEnt
             return
         }
     }
-    file_icon(mut v, "art", file_category(item.name, item.kind), size)
+    let wanted = if extension_of(item.name) == "lnk" { item.path.clone() } else { icon_path(item.name, item.kind) }
+    for i in 0..s.file_icons.len() {
+        if s.file_icons[i].path == wanted && !s.file_icons[i].id.is_none() {
+            v.image("art", ui.Size { w: size, h: size }, s.file_icons[i].id)
+            return
+        }
+    }
+    file_icon(mut v, s.file_icons, "art", file_category(item.name, item.kind), size)
 }
 
-priv fn row_style(mut v: ui.View<Msg>, selected: bool) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(hex(if selected { SELECTED } else { BG })), hover_bg: .Some(hex(if selected { SELECTED } else { RAISED })), border_w: 1.0, border: .Some(hex(if selected { ACCENT } else { BG })), radius: 6.0, pad: ui.Insets.xy(6.0, 2.0) })
+priv fn row_style(s: State, mut v: ui.View<Msg>, selected: bool) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(hex(if selected { theme_color(s, SELECTED) } else { theme_color(s, BG) })), hover_bg: .Some(hex(if selected { theme_color(s, SELECTED) } else { theme_color(s, RAISED) })), border_w: 1.0, border: .Some(hex(if selected { theme_color(s, ACCENT) } else { theme_color(s, BG) })), radius: 6.0, pad: ui.Insets.xy(6.0, 2.0) })
 }
 
 priv fn draw_header(s: State, mut v: ui.View<Msg>) {
-    let st = v.style(ui.Style { bg: .Some(hex(BG)), pad: ui.Insets.xy(14.0, 0.0) })
-    let click = v.style(ui.Style { color: .Some(hex(MUTED)), font: ui.Font.sized(11.0, ui.FACE_MEDIUM), hover_bg: .Some(hex(HOVER)), radius: 4.0, pad: ui.Insets.xy(4.0, 2.0), text_trim: .Cap })
+    let st = v.style(ui.Style { bg: .Some(hex(theme_color(s, BG))), pad: ui.Insets.xy(14.0, 0.0) })
+    let click = v.style(ui.Style { color: .Some(hex(theme_color(s, MUTED))), font: ui.Font.sized(11.0, ui.FACE_MEDIUM), hover_bg: .Some(hex(theme_color(s, HOVER))), radius: 4.0, pad: ui.Insets.xy(4.0, 2.0), text_trim: .Cap })
     let widths = explorer_details_widths()
     let columns: [(str, SortKey, ui.Sizing); 4] = [
-        ("Name", SortKey.Name, .Fill), ("Date modified", SortKey.Modified, .Fixed(widths[1])),
-        ("Type", SortKey.Type, .Fixed(widths[2])), ("Size", SortKey.Size, .Fixed(widths[3])),
+        ("Name", SortKey.Name, .Fixed(s.cols[0] + 21.0)), ("Date modified", SortKey.Modified, .Fixed(s.cols[1])),
+        ("Type", SortKey.Type, .Fixed(s.cols[2])), ("Size", SortKey.Size, .Fixed(s.cols[3])),
     ]
     v.row("details-header", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, style: st }) { mut v =>
-        v.spacer("icon-column", .Fixed(28.0), .Fill)
         for i in 0..4u64 {
             let (label, key, width) = columns[i]
             v.row_ix(i, ui.Box { w: width, h: .Fixed(24.0), align: .Center, style: click }) { mut v =>
@@ -682,40 +1086,138 @@ priv fn draw_header(s: State, mut v: ui.View<Msg>) {
                 let arrow = if s.sort_key != key { "" } else if s.sort_descending { "  ▼" } else { "  ▲" }
                 v.text("label", "${label}${arrow}", ui.StyleId.none())
             }
+            let line = v.style(ui.Style { bg: .Some(hex(theme_color(s, BORDER))), hover_bg: .Some(hex(theme_color(s, ACCENT))) })
+            v.col_ix(i + 10u64, ui.Box { w: .Fixed(5.0), h: .Fixed(24.0), style: line }) { mut v => v.spacer("grip", .Fill, .Fill) }
+            v.on_input(|move event| {
+                let at = event.rect.x + event.x
+                match event.kind {
+                    .Down { button: .Left, .. } => .Send(.ColStart(i, at))
+                    .Move => .Send(.ColMove(at))
+                    .Up { .. } => .Send(.ColEnd)
+                    .Cancel => .Send(.ColEnd)
+                    .Leave => .Send(.ColEnd)
+                    _ => .Pass
+                }
+            })
         }
     }
 }
 
 priv fn draw_detail_row(s: State, mut v: ui.View<Msg>, index: u64, item: explorer_core.DirectoryEntry, name_limit: u64) needs { std.sys.Clock } {
     let selected = s.selection.paths.contains(item.path.clone())
-    let st = row_style(mut v, selected)
-    let name = text_style(mut v, 12.5, if item.hidden { MUTED } else { INK })
-    let meta = text_style(mut v, 11.5, MUTED)
+    let st = row_style(s, mut v, selected || s.drop_path == item.path)
+    let name = text_style(s, mut v, 12.5, if item.hidden { MUTED } else { INK })
+    let meta = text_style(s, mut v, 11.5, MUTED)
     let widths = explorer_details_widths()
     let row = details_row_from_entry(item)
     let cut = s.clipboard.cut && s.clipboard.paths.contains(item.path.clone())
-    v.row_ix(index, ui.Box { w: .Fill, h: .Fixed(30.0), style: st, align: .Center }) { mut v =>
+    v.row_ix(index, ui.Box { w: .Hug, h: .Fixed(30.0), style: st, align: .Center }) { mut v =>
         v.row("art-cell", ui.Box { w: .Fixed(28.0), h: .Fill, align: .Center }) { mut v => item_art(s, mut v, item, 20.0) }
-        v.text_box("name", shorten(item.name, name_limit), .Fill, .Hug, if cut { meta } else { name })
-        v.text_box("modified", if item.modified_ns == 0i64 { "" } else { row.modified }, .Fixed(widths[1]), .Hug, meta)
-        v.text_box("kind", row.kind, .Fixed(widths[2]), .Hug, meta)
-        v.text_box("size", row.size, .Fixed(widths[3]), .Hug, meta)
+        v.text_box("name", shorten(item.name, (s.cols[0] / 7.5).to_u64()), .Fixed(s.cols[0] - 7.0), .Hug, if cut { meta } else { name })
+        v.on_input(|move event| selected_name_reply(selected, s.selection.paths.len(), event))
+        v.spacer("gap0", .Fixed(5.0), .Fill)
+        v.text_box("modified", if item.modified_ns == 0i64 { "" } else { row.modified }, .Fixed(s.cols[1]), .Hug, meta)
+        v.spacer("gap1", .Fixed(5.0), .Fill)
+        v.text_box("kind", row.kind, .Fixed(s.cols[2]), .Hug, meta)
+        v.spacer("gap2", .Fixed(5.0), .Fill)
+        v.text_box("size", folder_size_label(s, item, row.size), .Fixed(s.cols[3]), .Hug, meta)
+        v.spacer("gap3", .Fixed(5.0), .Fill)
     }
     let path = item.path.clone()
     let folder = item.kind == 2u8
-    v.on_input(|move event| pointer_selection_reply(path.clone(), folder, event))
+    v.on_input(|move event| {
+        let y = index.to_f32() * 32.0 + event.y
+        match event.kind {
+            .Move => .Send(.DragMove(event.x, y, 1u64))
+            .Up { .. } => .Send(.DragEnd)
+            .Cancel => .Send(.DragEnd)
+            .Down { button: .Left, clicks: 1 } => if (event.mods.cmd || event.mods.ctrl) || event.mods.shift {
+                pointer_selection_reply(path.clone(), folder, event)
+            } else {
+                .Send(.RowPress(path.clone(), event.x, y))
+            }
+            _ => pointer_selection_reply(path.clone(), folder, event)
+        }
+    })
+}
+
+priv fn folder_size_label(s: State, item: explorer_core.DirectoryEntry, file_size: str) -> str {
+    if item.kind != 2u8 { return file_size.clone() }
+    match s.folder_sizes.lookup(item.path.clone()) {
+        .Some(size) => match size.state {
+            "complete" => format_file_size(size.bytes),
+            "partial" => "${format_file_size(size.bytes)} (partial)",
+            "queued" => "Pending...",
+            "running" => "Calculating...",
+            _ => "Unavailable",
+        },
+        .None => "Unknown",
+    }
+}
+
+priv fn visible_folder_sizes_pending(s: State) -> bool {
+    if s.view_mode != ViewMode.Details || s.results_mode || s.current_path == THIS_PC { return false }
+    let items = shown_items(s)
+    let shown = if items.len() < s.limit { items.len() } else { s.limit }
+    for i in 0..shown {
+        if items[i].kind == 2u8 {
+            match s.folder_sizes.lookup(items[i].path.clone()) {
+                .None => return true,
+                .Some(size) => if size.state == "queued" || size.state == "running" { return true },
+            }
+        }
+    }
+    false
+}
+
+priv fn poll_visible_folder_sizes(mut s: State) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if s.view_mode != ViewMode.Details || s.results_mode || s.current_path == THIS_PC { return }
+    let items = shown_items(s)
+    let shown = if items.len() < s.limit { items.len() } else { s.limit }
+    let starts: u64 = 0
+    let polls: u64 = 0
+    for i in 0..shown {
+        if items[i].kind != 2u8 { continue }
+        let path = items[i].path.clone()
+        match s.folder_sizes.lookup(path.clone()) {
+            .None => {
+                if starts >= 4u64 { continue }
+                starts += 1
+                match local_folder_size(path.clone(), s.folder_size_force_refresh) {
+                    .Some(response) => s.folder_sizes.insert(path, FolderSizeUiState { job_id: response.job_id, state: response.state, bytes: response.bytes, errors: response.errors }),
+                    .None => s.folder_sizes.insert(path, FolderSizeUiState { job_id: 0, state: "unavailable", bytes: 0, errors: 1 }),
+                }
+            },
+            .Some(current) => {
+                if (current.state == "queued" || current.state == "running") && polls < 4u64 {
+                    polls += 1
+                    match local_folder_size_status(current.job_id) {
+                        .Some(response) => s.folder_sizes.insert(path, FolderSizeUiState { job_id: response.job_id, state: response.state, bytes: response.bytes, errors: response.errors }),
+                        .None => s.folder_sizes.insert(path, FolderSizeUiState { job_id: current.job_id, state: "unavailable", bytes: current.bytes, errors: current.errors + 1 }),
+                    }
+                }
+            },
+        }
+    }
+    if s.folder_size_force_refresh {
+        let remaining = false
+        for i in 0..shown {
+            if items[i].kind == 2u8 && s.folder_sizes.lookup(items[i].path.clone()) is .None { remaining = true }
+        }
+        if !remaining { s.folder_size_force_refresh = false }
+    }
 }
 
 priv fn cell_width(mode: ViewMode) -> f32 {
     match mode { .Details => 800.0, .List => 240.0, .Tiles => 270.0, .LargeIcons => 132.0 }
 }
 
-priv fn draw_cell(s: State, mut v: ui.View<Msg>, index: u64, item: explorer_core.DirectoryEntry) needs { std.sys.Clock } {
+priv fn draw_cell(s: State, mut v: ui.View<Msg>, line: u64, columns: u64, index: u64, item: explorer_core.DirectoryEntry) needs { std.sys.Clock } {
     let selected = s.selection.paths.contains(item.path.clone())
-    let st = row_style(mut v, selected)
+    let st = row_style(s, mut v, selected)
     let cut = s.clipboard.cut && s.clipboard.paths.contains(item.path.clone())
-    let name = text_style(mut v, 12.0, if item.hidden || cut { MUTED } else { INK })
-    let meta = text_style(mut v, 11.0, MUTED)
+    let name = text_style(s, mut v, 12.0, if item.hidden || cut { MUTED } else { INK })
+    let meta = text_style(s, mut v, 11.0, MUTED)
     let path = item.path.clone()
     let folder = item.kind == 2u8
     let width = cell_width(s.view_mode)
@@ -724,6 +1226,7 @@ priv fn draw_cell(s: State, mut v: ui.View<Msg>, index: u64, item: explorer_core
             v.col_ix(index, ui.Box { w: .Fixed(width), h: .Fixed(130.0), gap: 8.0, align: .Center, justify: .Center, style: st }) { mut v =>
                 item_art(s, mut v, item, 84.0)
                 v.text("name", shorten(item.name, 17u64), name)
+                v.on_input(|move event| selected_name_reply(selected, s.selection.paths.len(), event))
             }
         },
         .Tiles => {
@@ -732,6 +1235,7 @@ priv fn draw_cell(s: State, mut v: ui.View<Msg>, index: u64, item: explorer_core
                 v.col("text", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
                     let row = details_row_from_entry(item)
                     v.text("name", shorten(item.name, 26u64), name)
+                    v.on_input(|move event| selected_name_reply(selected, s.selection.paths.len(), event))
                     v.text("meta", if row.size.is_empty() { row.kind } else { "${row.kind} · ${row.size}" }, meta)
                 }
             }
@@ -740,14 +1244,32 @@ priv fn draw_cell(s: State, mut v: ui.View<Msg>, index: u64, item: explorer_core
             v.row_ix(index, ui.Box { w: .Fixed(width), h: .Fixed(30.0), gap: 8.0, align: .Center, style: st }) { mut v =>
                 item_art(s, mut v, item, 20.0)
                 v.text("name", shorten(item.name, 28u64), name)
+                v.on_input(|move event| selected_name_reply(selected, s.selection.paths.len(), event))
             }
         },
     }
-    v.on_input(|move event| pointer_selection_reply(path.clone(), folder, event))
+    let height: f32 = match s.view_mode { .LargeIcons => 130.0, .Tiles => 68.0, _ => 30.0 }
+    let left = index.to_f32() * (width + 6.0)
+    let top = line.to_f32() * (height + 2.0)
+    v.on_input(|move event| {
+        let x = left + event.x
+        let y = top + event.y
+        match event.kind {
+            .Move => .Send(.DragMove(x, y, columns))
+            .Up { .. } => .Send(.DragEnd)
+            .Cancel => .Send(.DragEnd)
+            .Down { button: .Left, clicks: 1 } => if event.mods.cmd || event.mods.ctrl || event.mods.shift {
+                pointer_selection_reply(path.clone(), folder, event)
+            } else {
+                .Send(.RowPress(path.clone(), x, y))
+            }
+            _ => pointer_selection_reply(path.clone(), folder, event)
+        }
+    })
 }
 
 priv fn main_width(s: State, total: f32) -> f32 {
-    total - 196.0 - (if s.show_preview { 300.0 } else { 0.0 })
+    total - s.sidebar_w - 5.0 - (if s.show_preview { s.preview_w + 5.0 } else { 0.0 })
 }
 
 priv fn view_columns(s: State, total: f32) -> u64 {
@@ -756,11 +1278,11 @@ priv fn view_columns(s: State, total: f32) -> u64 {
 
 priv fn draw_items(s: State, mut v: ui.View<Msg>, columns: u64, total_width: f32) needs { std.sys.Clock } {
     let items = shown_items(s)
-    let strong = strong_style(mut v, 14.0)
-    let muted = text_style(mut v, 12.0, MUTED)
+    let strong = strong_style(s, mut v, 14.0)
+    let muted = text_style(s, mut v, 12.0, MUTED)
     if items.is_empty() {
         v.col("empty", ui.Box { h: .Fixed(240.0), gap: 12.0, align: .Center, justify: .Center }) { mut v =>
-            file_icon(mut v, "icon", .Folder, 56.0)
+            file_icon(mut v, s.file_icons, "icon", .Folder, 56.0)
             v.text("title", if s.results_mode || !s.query.is_empty() { "Nothing matches" } else { "This folder is empty" }, strong)
             v.text("detail", if s.results_mode { "Index the folder first, or try another name." } else if !s.query.is_empty() { "Press Enter to search the index instead." } else { "Right-click to create or paste something." }, muted)
         }
@@ -777,29 +1299,29 @@ priv fn draw_items(s: State, mut v: ui.View<Msg>, columns: u64, total_width: f32
             v.row_ix(r, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
                 for c in 0..columns {
                     let i = r * columns + c
-                    if i < shown { draw_cell(s, mut v, c, items[i]) }
+                    if i < shown { draw_cell(s, mut v, r, columns, c, items[i]) }
                 }
             }
         }
     }
     if shown < items.len() {
-        icon_button(mut v, "show-more", .Plus, "Show more (${items.len() - shown} left)", true, .ShowMore)
+        icon_button(s, mut v, s.file_icons, "show-more", .Plus, "Show more (${items.len() - shown} left)", true, .ShowMore)
     }
 }
 
 priv fn draw_dialog(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     if s.file_dialog.kind == .Closed && s.confirm_delete.is_empty() { return }
-    let st = v.style(ui.Style { bg: .Some(hex(RAISED)), border_w: 1.0, border: .Some(hex(if s.confirm_delete.is_empty() { ACCENT } else { DANGER })), radius: 8.0, pad: ui.Insets.all(12.0) })
-    let field = v.style(ui.Style { bg: .Some(hex(BG)), color: .Some(hex(INK)), border_w: 1.0, border: .Some(hex(BORDER)), radius: 6.0, pad: ui.Insets.xy(10.0, 4.0) })
-    let heading = strong_style(mut v, 13.0)
-    let muted = text_style(mut v, 12.0, MUTED)
+    let st = v.style(ui.Style { bg: .Some(hex(theme_color(s, RAISED))), border_w: 1.0, border: .Some(hex(if s.confirm_delete.is_empty() { theme_color(s, ACCENT) } else { theme_color(s, DANGER) })), radius: 8.0, pad: ui.Insets.all(12.0) })
+    let field = v.style(ui.Style { bg: .Some(hex(theme_color(s, BG))), color: .Some(hex(theme_color(s, INK))), border_w: 1.0, border: .Some(hex(theme_color(s, BORDER))), radius: 6.0, pad: ui.Insets.xy(10.0, 4.0) })
+    let heading = strong_style(s, mut v, 13.0)
+    let muted = text_style(s, mut v, 12.0, MUTED)
     v.col("file-operation-dialog", ui.Box { w: .Fill, gap: 10.0, style: st }) { mut v =>
         if !s.confirm_delete.is_empty() {
             v.text("title", "Permanently delete ${s.confirm_delete.len()} item(s)?", heading)
             v.text("detail", "This skips the Recycle Bin and cannot be undone.", muted)
             v.row("actions", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
-                icon_button(mut v, "confirm", .Delete, "Delete forever", true, .ConfirmDelete)
-                icon_button(mut v, "cancel", .Close, "Cancel", true, .CancelFileOperation)
+                icon_button(s, mut v, s.file_icons, "confirm", .Delete, "Delete forever", true, .ConfirmDelete)
+                icon_button(s, mut v, s.file_icons, "cancel", .Close, "Cancel", true, .CancelFileOperation)
             }
             return
         }
@@ -823,23 +1345,23 @@ priv fn draw_dialog(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
         }
         if !s.file_dialog.message.is_empty() { v.text("message", s.file_dialog.message, muted) }
         v.row("file-operation-actions", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
-            if s.file_dialog.kind != .Properties { icon_button(mut v, "submit", .Plus, "Apply", true, .SubmitFileOperation) }
-            icon_button(mut v, "cancel", .Close, if s.file_dialog.kind == .Properties { "Close" } else { "Cancel" }, true, .CancelFileOperation)
+            if s.file_dialog.kind != .Properties { icon_button(s, mut v, s.file_icons, "submit", .Plus, "Apply", true, .SubmitFileOperation) }
+            icon_button(s, mut v, s.file_icons, "cancel", .Close, if s.file_dialog.kind == .Properties { "Close" } else { "Cancel" }, true, .CancelFileOperation)
         }
     }
 }
 
 priv fn draw_preview(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
-    let side = v.style(ui.Style { bg: .Some(hex(SURFACE)) })
-    let heading = strong_style(mut v, 13.0)
-    let muted = text_style(mut v, 11.5, MUTED)
-    let code = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(hex(INK)), bg: .Some(hex(BG)), radius: 8.0, pad: ui.Insets.all(10.0) })
-    v.scroll("preview-pane", ui.Box { w: .Fixed(300.0), h: .Fill, gap: 10.0, pad: ui.Insets.all(14.0), style: side }) { mut v =>
+    let side = v.style(ui.Style { bg: .Some(hex(theme_color(s, SURFACE))) })
+    let heading = strong_style(s, mut v, 13.0)
+    let muted = text_style(s, mut v, 11.5, MUTED)
+    let code = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(hex(theme_color(s, INK))), bg: .Some(hex(theme_color(s, BG))), radius: 8.0, pad: ui.Insets.all(10.0) })
+    v.scroll("preview-pane", ui.Box { w: .Fixed(s.preview_w), h: .Fill, gap: 10.0, pad: ui.Insets.all(14.0), style: side }) { mut v =>
         let item = find_item(s, s.selection.anchor_path)
         if item is .None {
             let title = if s.current_path == THIS_PC { THIS_PC } else { tab_label(s.current_path) }
             v.col("folder-summary", ui.Box { h: .Fixed(170.0), gap: 12.0, align: .Center, justify: .Center }) { mut v =>
-                file_icon(mut v, "icon", .Folder, 72.0)
+                file_icon(mut v, s.file_icons, "icon", .Folder, 72.0)
                 v.text("name", shorten(title, 30u64), heading)
                 v.text("hint", "Select a file to preview it", muted)
             }
@@ -848,14 +1370,21 @@ priv fn draw_preview(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
         let .Some(entry) = item else { return }
         let details = details_row_from_entry(entry)
         v.col("art", ui.Box { h: .Fixed(196.0), align: .Center, justify: .Center }) { mut v =>
-            if !s.preview.is_empty() && s.preview[0].path == entry.path && !s.preview[0].id.is_none() {
+            if s.preview_animation_path == entry.path && !s.preview_animation.is_empty() {
+                let frame = s.preview_animation[s.preview_animation_index % s.preview_animation.len()]
+                let (w, h) = (frame.w.to_f32(), frame.h.to_f32())
+                let fit_w = 272.0 / w
+                let fit_h = 196.0 / h
+                let scale = if fit_w < fit_h { fit_w } else { fit_h }
+                v.image("animated-picture", ui.Size { w: w * scale, h: h * scale }, frame.id)
+            } else if !s.preview.is_empty() && s.preview[0].path == entry.path && !s.preview[0].id.is_none() {
                 let (w, h) = (s.preview[0].w.to_f32(), s.preview[0].h.to_f32())
                 let fit_w = 272.0 / w
                 let fit_h = 196.0 / h
                 let scale = if fit_w < fit_h { fit_w } else { fit_h }
                 v.image("picture", ui.Size { w: w * scale, h: h * scale }, s.preview[0].id)
             } else {
-                file_icon(mut v, "icon", file_category(entry.name, entry.kind), 96.0)
+                file_icon(mut v, s.file_icons, "icon", file_category(entry.name, entry.kind), 96.0)
             }
         }
         v.text("preview-name", shorten(entry.name, 34u64), heading)
@@ -863,8 +1392,8 @@ priv fn draw_preview(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
         if entry.modified_ns != 0i64 { v.text("preview-modified", "Modified ${details.modified}", muted) }
         if s.selection.paths.len() > 1u64 { v.text("preview-selected", "${s.selection.paths.len()} selected · ${format_file_size(selected_size_bytes(s))}", muted) }
         v.row("preview-actions", ui.Box { h: .Fixed(32.0), gap: 6.0 }) { mut v =>
-            icon_button(mut v, "open", .Forward, "Open", true, .OpenSelected)
-            icon_button(mut v, "info", .Details, "Properties", true, .ShowProperties)
+            icon_button(s, mut v, s.file_icons, "open", .Forward, "Open", true, .OpenSelected)
+            icon_button(s, mut v, s.file_icons, "info", .Details, "Properties", true, .ShowProperties)
         }
         if !s.preview_text.is_empty() && s.preview_text_path == entry.path {
             v.col("text-preview", ui.Box { w: .Fill, style: code }) { mut v =>
@@ -881,18 +1410,18 @@ priv fn draw_preview(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
 
 priv fn draw_viewer(s: State, mut v: ui.View<Msg>, width: f32, height: f32) {
     let back = v.style(ui.Style { bg: .Some(hex(0x0c0d10u32)) })
-    let heading = strong_style(mut v, 13.0)
-    let muted = text_style(mut v, 12.0, MUTED)
+    let heading = strong_style(s, mut v, 13.0)
+    let muted = text_style(s, mut v, 12.0, MUTED)
     let area_w = width - 196.0 - 32.0
     let area_h = height - 40.0 - 46.0 - 42.0 - 28.0 - 46.0 - 32.0
     v.col("viewer", ui.Box { w: .Fill, h: .Fill, style: back }) { mut v =>
         v.row("viewer-bar", ui.Box { h: .Fixed(46.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 6.0) }) { mut v =>
-            icon_button(mut v, "previous", .Back, "", true, .ViewerStep(-1))
-            icon_button(mut v, "next", .Forward, "", true, .ViewerStep(1))
+            icon_button(s, mut v, s.file_icons, "previous", .Back, "", true, .ViewerStep(-1))
+            icon_button(s, mut v, s.file_icons, "next", .Forward, "", true, .ViewerStep(1))
             v.text("name", shorten(tab_label(s.viewer_path), 60u64), heading)
             v.space()
-            icon_button(mut v, "external", .Panel, "Open in app", true, .OpenSelected)
-            icon_button(mut v, "close", .Close, "Close (Esc)", true, .CloseViewer)
+            icon_button(s, mut v, s.file_icons, "external", .Panel, "Open in app", true, .OpenSelected)
+            icon_button(s, mut v, s.file_icons, "close", .Close, "Close (Esc)", true, .CloseViewer)
         }
         v.col("stage", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             let ready = !s.viewer.is_empty() && s.viewer[0].path == s.viewer_path
@@ -911,24 +1440,32 @@ priv fn draw_viewer(s: State, mut v: ui.View<Msg>, width: f32, height: f32) {
 }
 
 priv fn draw_status(s: State, mut v: ui.View<Msg>) {
-    let bar = v.style(ui.Style { bg: .Some(hex(SURFACE)), border_w: 1.0, border: .Some(hex(BORDER)) })
-    let muted = text_style(mut v, 11.0, MUTED)
-    let bad = text_style(mut v, 11.0, DANGER)
-    let count = shown_items(s).len()
-    v.row("status-bar", ui.Box { h: .Fixed(28.0), align: .Center, gap: 16.0, pad: ui.Insets.xy(12.0, 2.0), style: bar }) { mut v =>
-        v.text("items", if s.results_mode { "${count} results" } else { "${count} items" }, muted)
-        if !s.selection.paths.is_empty() { v.text("selection", "${s.selection.paths.len()} selected · ${format_file_size(selected_size_bytes(s))}", muted) }
+    let bar = v.style(ui.Style { bg: .Some(hex(theme_color(s, SURFACE))), border_w: 1.0, border: .Some(hex(theme_color(s, BORDER))) })
+    let muted = text_style(s, mut v, 11.0, MUTED)
+    let bad = text_style(s, mut v, 11.0, DANGER)
+    v.row("status-bar", ui.Box { h: .Fixed(34.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 3.0), style: bar }) { mut v =>
         if !s.error.is_empty() { v.text("error", s.error, bad) }
         v.space()
-        if !s.status.is_empty() { v.text("status", s.status, muted) }
+        // Completed index counts are not actionable footer information. Keep
+        // transient operation feedback and warnings, but put app controls here.
+        if !s.status.is_empty() && !s.status.starts_with("Indexed ") { v.text("status", s.status, muted) }
         if !s.quick_access_warning.is_empty() { v.text("quick-access-warning", s.quick_access_warning, muted) }
+        let button = v.style(ui.Style { color: .Some(hex(theme_color(s, INK))), hover_bg: .Some(hex(theme_color(s, HOVER))), radius: 5.0, pad: ui.Insets.xy(5.0, 1.0) })
+        v.row("footer-settings", ui.Box { w: .Fixed(28.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: button }) { mut v =>
+            v.on_click(.ToggleSettings)
+            glyph_icon(mut v, s.file_icons, "glyph", .Settings, theme_color(s, INK))
+        }
+        v.row("footer-preview", ui.Box { w: .Fixed(28.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: button }) { mut v =>
+            v.on_click(.TogglePreview)
+            glyph_icon(mut v, s.file_icons, "glyph", .Panel, theme_color(s, INK))
+        }
     }
 }
 
 priv fn draw_menu(s: State, mut v: ui.View<Msg>, width: f32, height: f32) {
-    let entries = menu_entries(s.selection.paths.len(), s.selection.paths.len() == 1u64 && is_folder_path(s, s.selection.anchor_path), s.menu_background, extension_of(s.selection.anchor_path) == "zip")
+    let entries = menu_entries(s.selection.paths.len(), s.selection.paths.len() == 1u64 && is_folder_path(s, s.selection.anchor_path), s.menu_background, extension_of(s.selection.anchor_path) == "zip", !s.clipboard.paths.is_empty(), s.menu_extended)
     // Keep the menu inside the window.
-    let max_y = height - (if s.menu_background { 210.0 } else { 440.0 })
+    let max_y = height - (if s.menu_background { 250.0 } else { 480.0 })
     let x = if s.menu_x > width - 240.0 { width - 240.0 } else { s.menu_x }
     let y = if s.menu_y > max_y { max_y } else { s.menu_y }
     v.col("menu-layer", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -936,14 +1473,38 @@ priv fn draw_menu(s: State, mut v: ui.View<Msg>, width: f32, height: f32) {
         v.row("menu-row", ui.Box { h: .Hug }) { mut v =>
             v.spacer("left", .Fixed(x), .Fixed(1.0))
             v.col("anchor", ui.Box { w: .Fixed(1.0), h: .Fixed(1.0) }) { mut v =>
-                ui.kit.menu_with(mut v, "context-menu", s.context_menu, entries.view_of(), .Dark, ui.kit.MenuConfig { width: 230.0, max_height: 460.0, dismiss_on_outside: true, dismiss_on_escape: true }, .ContextMenuClose, |index| .ContextMenuSelect(index))
+                ui.kit.menu_with(mut v, "context-menu", s.context_menu, entries.view_of(), .Dark, ui.kit.MenuConfig { width: 250.0, max_height: 520.0, dismiss_on_outside: true, dismiss_on_escape: true }, .ContextMenuClose, |index| .ContextMenuSelect(index))
+            }
+        }
+    }
+}
+
+priv fn draw_drag_preview(s: State, mut v: ui.View<Msg>, width: f32, height: f32) {
+    if !s.carrying || !s.carried || s.selection.paths.is_empty() { return }
+    let panel = v.style(ui.Style { bg: .Some(hex(theme_color(s, RAISED))), border_w: 1.0, border: .Some(hex(theme_color(s, if s.drop_path.is_empty() { BORDER } else { ACCENT }))), radius: 8.0, pad: ui.Insets.all(10.0) })
+    let heading = strong_style(s, mut v, 12.5)
+    let muted = text_style(s, mut v, 11.0, MUTED)
+    let pointer_x = s.sidebar_w + 5.0 + s.cur_x
+    let pointer_y = 132.0 + s.cur_y
+    let x = if pointer_x + 300.0 > width { pointer_x - 300.0 } else { pointer_x + 12.0 }
+    let y = if pointer_y > 170.0 { pointer_y - 160.0 } else { pointer_y + 14.0 }
+    v.col("drag-preview-layer", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.spacer("drag-top", .Fill, .Fixed(if y < 0.0 { 0.0 } else { y }))
+        v.row("drag-position", ui.Box { h: .Hug }) { mut v =>
+            v.spacer("drag-left", .Fixed(if x < 0.0 { 0.0 } else { x }), .Fixed(1.0))
+            v.col("drag-card", ui.Box { w: .Fixed(286.0), gap: 5.0, style: panel }) { mut v =>
+                v.text("drag-count", "${s.selection.paths.len()} item(s) · Move", heading)
+                let limit = if s.selection.paths.len() < 3u64 { s.selection.paths.len() } else { 3u64 }
+                for i in 0..limit { v.text_box("drag-name-${i}", tab_label(s.selection.paths[i]), .Fill, .Hug, muted) }
+                if s.selection.paths.len() > limit { v.text("drag-more", "+${s.selection.paths.len() - limit} more", muted) }
+                v.text("drag-target", if s.drop_path.is_empty() { "Drop on a folder" } else { "Move into ${tab_label(s.drop_path)}" }, heading)
             }
         }
     }
 }
 
 fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
-    let root = v.style(ui.Style { bg: .Some(hex(BG)), pad: ui.Insets.all(0.0) })
+    let root = v.style(ui.Style { bg: .Some(hex(theme_color(s, BG))), pad: ui.Insets.all(0.0) })
     let width = v.width()
     let height = v.height()
     let columns = view_columns(s, width)
@@ -961,6 +1522,14 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
             v.key(.Char { ch: 99u32 }, ui.Mods { cmd: true, shift: true }, .CopyPath)
             v.key(.Delete, ui.Mods {}, .Delete)
             v.key(.Delete, ui.Mods { shift: true }, .DeletePermanently)
+            v.key(.Char { ch: 100u32 }, ui.Mods { shift: true }, .DeletePermanently)
+            // Type a letter to select the next item starting with it.
+            let letters = "a b c d e f g h i j k l m n o p q r s t u v w x y z".split(" ")
+            let ch = 97u32
+            for i in 0..letters.len() {
+                v.key(.Char { ch: ch }, ui.Mods {}, .JumpToLetter(letters[i].clone()))
+                ch += 1u32
+            }
             v.key(.Space, ui.Mods {}, .QuickLook)
             v.key(.Char { ch: 32u32 }, ui.Mods { cmd: true }, .ToggleSelected)
             v.key(.Char { ch: 110u32 }, ui.Mods { cmd: true, shift: true }, .CreateFolder)
@@ -972,6 +1541,18 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
             v.key(.Enter, ui.Mods { opt: true }, .ShowProperties)
             v.key(.F { n: 2u8 }, ui.Mods {}, .RenameSelected)
             v.key(.F { n: 5u8 }, ui.Mods {}, .Refresh)
+            v.key(.Char { ch: 114u32 }, ui.Mods { cmd: true }, .Refresh)
+            v.key(.Char { ch: 100u32 }, ui.Mods { cmd: true }, .Delete)
+            v.key(.Char { ch: 112u32 }, ui.Mods { opt: true }, .TogglePreview)
+            v.key(.F { n: 4u8 }, ui.Mods {}, .FocusAddress)
+            v.key(.Char { ch: 49u32 }, ui.Mods { cmd: true, shift: true }, .SetView(ViewMode.LargeIcons))
+            v.key(.Char { ch: 50u32 }, ui.Mods { cmd: true, shift: true }, .SetView(ViewMode.LargeIcons))
+            v.key(.Char { ch: 51u32 }, ui.Mods { cmd: true, shift: true }, .SetView(ViewMode.LargeIcons))
+            v.key(.Char { ch: 52u32 }, ui.Mods { cmd: true, shift: true }, .SetView(ViewMode.List))
+            v.key(.Char { ch: 53u32 }, ui.Mods { cmd: true, shift: true }, .SetView(ViewMode.List))
+            v.key(.Char { ch: 54u32 }, ui.Mods { cmd: true, shift: true }, .SetView(ViewMode.Details))
+            v.key(.Char { ch: 55u32 }, ui.Mods { cmd: true, shift: true }, .SetView(ViewMode.Tiles))
+            v.key(.Char { ch: 56u32 }, ui.Mods { cmd: true, shift: true }, .SetView(ViewMode.Tiles))
             if viewing {
                 v.key(.Left, ui.Mods {}, .ViewerStep(-1))
                 v.key(.Right, ui.Mods {}, .ViewerStep(1))
@@ -999,6 +1580,9 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
             if !s.selection.anchor_path.is_empty() {
                 v.key(.F { n: 10u8 }, ui.Mods { shift: true }, .ContextMenuOpen(s.selection.anchor_path.clone()))
             }
+            if s.settings_open {
+                draw_settings(s, mut v)
+            } else {
             draw_tabs(s, mut v)
             draw_navigation(s, mut v)
             draw_commands(s, mut v, width < 1180.0)
@@ -1007,22 +1591,50 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
                 if viewing {
                     draw_viewer(s, mut v, width, height)
                 } else {
+                    draw_divider(s, mut v, "sidebar-divider", true, width)
                     v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                         draw_dialog(s, mut v)
                         if s.view_mode == ViewMode.Details { draw_header(s, mut v) }
                         v.col("results-area", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                             v.scroll("results", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
-                                draw_items(s, mut v, columns, width)
+                                v.col("content", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                    draw_items(s, mut v, columns, width)
+                                    // Empty space below the items to start a drag in.
+                                    v.spacer("drag-room", .Fill, .Fixed(240.0))
+                                }
                             }
+                            // Attach selection to the whole results viewport, not just
+                            // the item content, so the left gutter is a valid start area.
+                            v.on_input(|move event| drag_reply(columns, event))
                         }
                         v.on_input(|move event| background_reply(event))
                     }
-                    if s.show_preview { draw_preview(s, mut v) }
+                    if s.show_preview {
+                        draw_divider(s, mut v, "preview-divider", false, width)
+                        draw_preview(s, mut v)
+                    }
                 }
             }
             draw_status(s, mut v)
+            }
+        }
+        if s.dragging && s.origin_y > 0.0 {
+            let x = s.origin_x + (if s.cur_x > s.drag_x { s.drag_x } else { s.cur_x })
+            let y = s.origin_y + (if s.cur_y > s.drag_y { s.drag_y } else { s.cur_y })
+            let w = if s.cur_x > s.drag_x { s.cur_x - s.drag_x } else { s.drag_x - s.cur_x }
+            let h = if s.cur_y > s.drag_y { s.cur_y - s.drag_y } else { s.drag_y - s.cur_y }
+            // Spacers position the box inside a layer above the page.
+            let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(theme_color(s, ACCENT), 0.18)), border_w: 1.0, border: .Some(hex(theme_color(s, ACCENT))) })
+            v.col("band", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.spacer("above", .Fill, .Fixed(y))
+                v.row("band-line", ui.Box { w: .Fill, h: .Fixed(h) }) { mut v =>
+                    v.spacer("before", .Fixed(x), .Fill)
+                    v.col("band-box", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { mut v => v.spacer("fill", .Fill, .Fill) }
+                }
+            }
         }
         if s.context_menu.open { draw_menu(s, mut v, width, height) }
+        if s.carrying && s.carried { draw_drag_preview(s, mut v, width, height) }
     }
 }
 
@@ -1045,7 +1657,7 @@ priv fn report(mut s: State, result: FileOpResult) {
 priv fn open_menu(mut s: State, background: bool) {
     s.menu_background = background
     s.context_menu.set_open(true)
-    let entries = menu_entries(s.selection.paths.len(), s.selection.paths.len() == 1u64 && is_folder_path(s, s.selection.anchor_path), background, extension_of(s.selection.anchor_path) == "zip")
+    let entries = menu_entries(s.selection.paths.len(), s.selection.paths.len() == 1u64 && is_folder_path(s, s.selection.anchor_path), background, extension_of(s.selection.anchor_path) == "zip", !s.clipboard.paths.is_empty(), s.menu_extended)
     let _ = s.context_menu.move_first(entries.view_of())
 }
 
@@ -1054,7 +1666,7 @@ priv fn open_viewer(mut s: State, path: str) {
     s.selection.select(path, visible_paths(s), .Replace)
 }
 
-priv fn open_path(mut s: State, path: str) needs { std.sys.Fs, std.sys.Process } {
+priv fn open_path(mut s: State, path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, ui.WindowHost } {
     if is_folder_path(s, path) {
         go(mut s, path)
     } else if s.host != 0u64 && decodable_image(tab_label(path)) && s.viewer_path.is_empty() {
@@ -1209,7 +1821,7 @@ priv fn open_tab(mut s: State, path: str) needs { std.sys.Fs } {
     s.current_path = path.clone()
 }
 
-priv fn activate_tab(mut s: State, id: u64) needs { std.sys.Fs } {
+priv fn activate_tab(mut s: State, id: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost } {
     for i in 0..s.tabs.len() {
         if s.tabs[i].id == id {
             s.active_tab = id
@@ -1219,6 +1831,21 @@ priv fn activate_tab(mut s: State, id: u64) needs { std.sys.Fs } {
         }
     }
     show_folder(mut s)
+}
+
+priv fn reorder_tab(mut s: State, id: u64, target: u64) {
+    let from = s.tabs.len()
+    for i in 0..s.tabs.len() { if s.tabs[i].id == id { from = i } }
+    if from >= s.tabs.len() || target >= s.tabs.len() || from == target { return }
+    let moved = s.tabs[from].clone()
+    let next: Vec<ExplorerTab> = []
+    let remaining: Vec<ExplorerTab> = []
+    for i in 0..s.tabs.len() { if i != from { remaining.push(s.tabs[i].clone()) } }
+    for i in 0..s.tabs.len() {
+        if i == target { next.push(moved.clone()) }
+        else { next.push(remaining[if i > target { i - 1u64 } else { i }].clone()) }
+    }
+    s.tabs = next
 }
 
 priv fn menu_command(mut s: State, id: str, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
@@ -1267,6 +1894,142 @@ priv fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<
             cancel_file_dialog_for_context_change(mut s)
             s.address_editing = false
             s.selection.select(path, visible_paths(s), gesture)
+        },
+        .JumpToLetter(letter) => {
+            let paths = visible_paths(s)
+            let items = shown_items(s)
+            let start = 0u64
+            for i in 0..paths.len() {
+                if paths[i] == s.selection.anchor_path { start = i + 1u64 }
+            }
+            for step in 0..items.len() {
+                let i = (start + step) % items.len()
+                if std.text.lower(items[i].name).starts_with(letter.clone()) {
+                    s.selection.select(items[i].path.clone(), paths, .Replace)
+                    if i >= s.limit { s.limit = i + 1u64 }
+                    break
+                }
+            }
+        },
+        .DragStart(x, y, add) => {
+            cancel_file_dialog_for_context_change(mut s)
+            s.address_editing = false
+            if !add { s.selection = SelectionState.new() }
+            s.drag_base = s.selection.paths.clone()
+            s.drag_x = x
+            s.drag_y = y
+            s.dragging = true
+            s.cur_x = x
+            s.cur_y = y
+            s.carrying = false
+        },
+        .DragOrigin(ox, oy, x, y, columns) => {
+            s.origin_x = ox
+            s.origin_y = oy
+            cmds.send(.DragMove(x, y, columns))
+        },
+        .DragMove(x, y, columns) => {
+            s.cur_x = x
+            s.cur_y = y
+            let far = (x - s.drag_x) * (x - s.drag_x) + (y - s.drag_y) * (y - s.drag_y) > 36.0
+            if s.carrying && (far || s.carried) {
+                s.carried = true
+                s.drop_path = ""
+                let under = items_in_rect(s, x, y, x, y, columns)
+                if under.len() == 1u64 && is_folder_path(s, under[0].clone()) && drag_target_valid(s.selection.paths, under[0]) {
+                    s.drop_path = under[0].clone()
+                }
+                s.status = if s.drop_path.is_empty() { "Drag onto a folder to move ${s.selection.paths.len()} item(s)" } else { "Release to move into ${tab_label(s.drop_path.clone())}" }
+            }
+            // Ignore hover moves and the jitter of a plain click.
+            let dx = x - s.drag_x
+            let dy = y - s.drag_y
+            if s.dragging && dx * dx + dy * dy > 16.0 {
+                let hits = items_in_rect(s, s.drag_x, s.drag_y, x, y, columns)
+                let next = s.drag_base.clone()
+                for i in 0..hits.len() {
+                    if !next.contains(hits[i].clone()) { next.push(hits[i].clone()) }
+                }
+                if !hits.is_empty() { s.selection.anchor_path = hits[0].clone() }
+                s.selection.paths = next
+            }
+        },
+        .ToggleSettings => s.settings_open = true,
+        .OpenSettings => s.settings_open = true,
+        .CloseSettings => s.settings_open = false,
+        .SetAppearanceMode(mode) => {
+            s.settings = apply_appearance_preset(s.settings, mode)
+            let _ = ui.WindowHost.set_theme(s.host, if s.settings.background == "light" { 1u64 } else { 0u64 })
+            refresh_icon_preview(mut s)
+            persist_preferences(mut s)
+        },
+        .SetAccentColor(value) => { s.settings.accent = value; persist_preferences(mut s) },
+        .SetBackgroundColor(value) => {
+            s.settings.background = value
+            let _ = ui.WindowHost.set_theme(s.host, if s.settings.background == "light" { 1u64 } else { 0u64 })
+            persist_preferences(mut s)
+        },
+        .SetForegroundColor(value) => { s.settings.foreground = value; persist_preferences(mut s) },
+        .SetContrastColor(value) => { s.settings.contrast = value; persist_preferences(mut s) },
+        .SetIconTransparent(value) => { s.settings.icon_transparent = value; refresh_icon_preview(mut s); persist_preferences(mut s) },
+        .DragEnd => {
+            if s.carried && !s.drop_path.is_empty() {
+                finish_drag_drop(mut s, s.drop_path.clone())
+            }
+            s.dragging = false
+            s.carrying = false
+            s.carried = false
+            s.drop_path = ""
+        },
+        .CancelDrag => {
+            s.dragging = false
+            s.carrying = false
+            s.carried = false
+            s.drop_path = ""
+        },
+        .ColStart(i, x) => {
+            s.col_drag = i
+            s.col_from_x = x
+            s.col_from_w = s.cols[i]
+        },
+        .ColMove(x) => {
+            let _ = ui.WindowHost.set_cursor(s.host, ui.PointerCursor.ResizeEW.raw())
+            if s.col_drag < 4u64 {
+                let w = s.col_from_w + x - s.col_from_x
+                s.cols[s.col_drag] = if w < 60.0 { 60.0 } else if w > 900.0 { 900.0 } else { w }
+            }
+        },
+        .ColEnd => {
+            s.col_drag = 4u64
+            let _ = ui.WindowHost.set_cursor(s.host, ui.PointerCursor.Default.raw())
+        },
+        .RowPress(path, x, y) => {
+            cancel_file_dialog_for_context_change(mut s)
+            s.address_editing = false
+            // Keep a multi-selection when dragging one of its items.
+            if !s.selection.paths.contains(path.clone()) { s.selection.select(path, visible_paths(s), .Replace) }
+            s.drag_x = x
+            s.drag_y = y
+            s.carrying = true
+            s.carried = false
+            s.dragging = false
+        },
+        .ResizeStart(sidebar) => s.resizing = if sidebar { 1u8 } else { 2u8 },
+        .Resize(wanted) => {
+            // Also sent while only hovering, so this shows the <-> cursor.
+            let _ = ui.WindowHost.set_cursor(s.host, ui.PointerCursor.ResizeEW.raw())
+            if s.resizing == 1u8 { s.sidebar_w = pane_width(wanted) }
+            if s.resizing == 2u8 { s.preview_w = pane_width(wanted) }
+        },
+        .DividerLeave => {
+            if s.resizing == 0u8 { let _ = ui.WindowHost.set_cursor(s.host, ui.PointerCursor.Default.raw()) }
+        },
+        .ResizeEnd => {
+            s.resizing = 0u8
+            if !s.layout_file.is_empty() {
+                let text = "${s.sidebar_w.to_u64()}\n${s.preview_w.to_u64()}"
+                let _ = std.sys.Fs.write(s.layout_file.clone(), std.bytes.of_str(text)) catch { _ => () }
+            }
         },
         .ClearSelection => {
             cancel_file_dialog_for_context_change(mut s)
@@ -1332,11 +2095,18 @@ priv fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<
                 s.selection.select(paths[target].clone(), paths, .Replace)
             }
         },
-        .SetView(mode) => s.view_mode = mode,
-        .TogglePreview => s.show_preview = !s.show_preview,
+        .SetView(mode) => {
+            s.view_mode = mode
+            persist_preferences(mut s)
+        },
+        .TogglePreview => {
+            s.show_preview = !s.show_preview
+            persist_preferences(mut s)
+        },
         .ContextMenuOpen(path) => {
             if !path.is_empty() {
                 cancel_file_dialog_for_context_change(mut s)
+                s.menu_extended = false
                 if !s.selection.paths.contains(path.clone()) {
                     s.selection.select(path, visible_paths(s), .Replace)
                 }
@@ -1351,6 +2121,7 @@ priv fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<
         .BackgroundMenu(x, y) => {
             cancel_file_dialog_for_context_change(mut s)
             s.selection = SelectionState.new()
+            s.menu_extended = false
             s.menu_x = x
             s.menu_y = y
             if s.current_path != THIS_PC { open_menu(mut s, true) }
@@ -1364,13 +2135,15 @@ priv fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<
         .FocusSearch => cmds.focus(ui.key("app").child("page").child("navigation").child("query")),
         .ContextMenuSelect(index) => {
             let background = s.menu_background
-            let entries = menu_entries(s.selection.paths.len(), s.selection.paths.len() == 1u64 && is_folder_path(s, s.selection.anchor_path), background, extension_of(s.selection.anchor_path) == "zip")
+            let entries = menu_entries(s.selection.paths.len(), s.selection.paths.len() == 1u64 && is_folder_path(s, s.selection.anchor_path), background, extension_of(s.selection.anchor_path) == "zip", !s.clipboard.paths.is_empty(), s.menu_extended)
             let ids = menu_ids(entries)
             s.context_menu.close()
             if index.to_u64() < ids.len() {
                 let id = ids[index.to_u64()].clone()
                 let selected = s.selection.anchor_path.clone()
                 match id {
+                    "more" => { s.menu_extended = true; open_menu(mut s, background) },
+                    "less" => { s.menu_extended = false; open_menu(mut s, background) },
                     "open-tab" => cmds.send(.OpenInTab(selected)),
                     "open-with" => { if !open_with(selected) { s.error = "Windows could not show the app list." } },
                     "pin" => toggle_pin(mut s, if background { s.current_path.clone() } else { selected }),
@@ -1445,6 +2218,16 @@ priv fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<
             s.loading = false
             run_job(mut s)
         },
+        .PollFolderSizes => {
+            s.folder_size_poll_scheduled = false
+            poll_visible_folder_sizes(mut s)
+        },
+        .PreviewAnimationStep => {
+            s.preview_animation_scheduled = false
+            if s.show_preview && s.preview_animation_path == s.selection.anchor_path && s.preview_animation.len() > 1u64 {
+                s.preview_animation_index = (s.preview_animation_index + 1u64) % s.preview_animation.len()
+            }
+        },
         .SetSort(key) => {
             if s.sort_key == key { s.sort_descending = !s.sort_descending }
             else { s.sort_key = key; s.sort_descending = false }
@@ -1455,6 +2238,7 @@ priv fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<
         },
         .CycleView => {
             s.view_mode = match s.view_mode { .Details => .List, .List => .Tiles, .Tiles => .LargeIcons, .LargeIcons => .Details }
+            persist_preferences(mut s)
         },
         .ToggleHidden => {
             s.show_hidden = !s.show_hidden
@@ -1462,6 +2246,7 @@ priv fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<
                 s.selection.retain_visible(visible_paths(s))
                 s.file_dialog.cancel_file_operation()
             }
+            persist_preferences(mut s)
         },
         .NewTab => {
             cancel_file_dialog_for_context_change(mut s)
@@ -1479,6 +2264,17 @@ priv fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<
                 activate_tab(mut s, id)
             }
         },
+        .TabDragStart(id) => s.dragged_tab = id,
+        .TabDragOver(id) => {
+            if s.dragged_tab != 0u64 && id != s.dragged_tab {
+                let target = s.tabs.len()
+                for i in 0..s.tabs.len() { if s.tabs[i].id == id { target = i } }
+                let from = s.tabs.len()
+                for i in 0..s.tabs.len() { if s.tabs[i].id == s.dragged_tab { from = i } }
+                if target < s.tabs.len() && from < s.tabs.len() { reorder_tab(mut s, s.dragged_tab, target) }
+            }
+        },
+        .TabDragEnd => s.dragged_tab = 0u64,
         .CloseTab(id) => {
             if s.tabs.len() > 1 {
                 cancel_file_dialog_for_context_change(mut s)
@@ -1538,6 +2334,8 @@ priv fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<
             s.selection.retain_visible(visible_paths(s))
             drop_pictures(s.host, s.thumbs)
             s.thumbs = []
+            s.folder_sizes = Map.new()
+            s.folder_size_force_refresh = true
             s.status = "Refreshed."
         },
         .Search => {
@@ -1578,7 +2376,15 @@ priv fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<
 
 fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Env, std.sys.Fs, ui.WindowHost } {
     cmds = update(mut s, move msg, move cmds)
+    if visible_folder_sizes_pending(s) && !s.folder_size_poll_scheduled {
+        s.folder_size_poll_scheduled = true
+        cmds.after(std.time.millis(500), .PollFolderSizes)
+    }
     refresh_preview_text(mut s)
+    if s.show_preview && s.preview_animation_path == s.selection.anchor_path && s.preview_animation.len() > 1u64 && !s.preview_animation_scheduled {
+        s.preview_animation_scheduled = true
+        cmds.after(std.time.millis(100), .PreviewAnimationStep)
+    }
     // Decode one picture per timer tick so input stays responsive.
     if !s.loading && !(next_job(s) is .Idle) {
         s.loading = true
@@ -1587,8 +2393,83 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
     move cmds
 }
 
+priv fn icon_path(name: str, kind: u8) -> str {
+    let icon = if kind == 2u8 { "folder-base" } else {
+        match extension_of(name) {
+            "pdf" => "pdf",
+            "doc" | "docx" | "odt" => "word",
+            "xls" | "xlsx" | "csv" => "table",
+            "ppt" | "pptx" => "powerpoint",
+            "md" | "markdown" => "markdown",
+            "json" => "json",
+            "js" => "javascript",
+            "ts" => "typescript",
+            "py" => "python",
+            "rs" => "rust",
+            "ps1" | "sh" | "bat" => "console",
+            "html" | "htm" => "html",
+            "css" => "css",
+            "c" | "h" => "c",
+            "cpp" => "cpp",
+            "java" => "java",
+            "go" => "go",
+            "ttf" | "otf" | "woff" | "woff2" => "font",
+            "iso" | "img" => "disc",
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" => "image",
+            "mp4" | "mkv" | "mov" | "webm" | "avi" => "video",
+            "mp3" | "wav" | "flac" | "ogg" | "m4a" => "audio",
+            "zip" | "7z" | "rar" | "tar" | "gz" => "zip",
+            "exe" | "msi" => "exe",
+            _ => "document",
+        }
+    }
+    "assets/icons/${icon}.png"
+}
+
+priv fn load_layout(mut s: State) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(s.layout_file.clone()) catch { _ => return }
+    let lines = text.split("\n")
+    if lines.len() < 2u64 { return }
+    for width in 140u64..521u64 {
+        if lines[0] == "${width}" { s.sidebar_w = width.to_f32() }
+        if lines[1] == "${width}" { s.preview_w = width.to_f32() }
+    }
+}
+
+/// Keep the indexing/API service independent from the visible Explorer window.
+/// The service is spawned by the desktop process with no console or inherited pipes,
+/// then detached so closing the window cannot terminate background work.
+priv fn ensure_background_shell() -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if local_health() is .Some(_) { return true }
+    let data = std.sys.Env.var("LOCALAPPDATA") ?? return false
+    let folder = std.path.join_in(std.path.host_flavor(), data, "Crippled")
+    let executable = std.path.join_in(std.path.host_flavor(), folder, "crippled-shell.exe")
+    let present = std.sys.Fs.exists(executable.clone()) catch { _ => false }
+    if !present { return false }
+    let command = std.sys.command(executable.clone())
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.File { path: std.path.join_in(std.path.host_flavor(), folder, "shell.stderr.log"), append: true },
+        own_group: false,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(command, options) catch { _ => return false }
+    match move child.detach() {
+        std.Result.Ok { .. } => true,
+        std.Result.Err { error } => {
+            let std.sys.IoDetachError { child, error: _ } = move error
+            std.sys.IoChild.abort(move child)
+            false
+        },
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
+        // The shell owns indexing and background jobs. Do not tie its lifetime to this window.
+        let _shell_started = ensure_background_shell()
         let state = State {}
         let home = std.sys.Env.var("USERPROFILE") ?? "C:\\"
         state.current_path = home.clone()
@@ -1600,6 +2481,13 @@ pub fn main() -> u8 {
                 let _ = std.sys.Fs.create_dir(folder) catch { _ => () }
                 state.pins_file = std.path.join_in(std.path.host_flavor(), folder, "pins.txt")
                 state.pins = load_pins(state.pins_file)
+                state.layout_file = std.path.join_in(std.path.host_flavor(), folder, "layout.txt")
+                load_layout(mut state)
+                state.settings_file = settings_path(data)
+                state.settings = load_settings(state.settings_file)
+                state.view_mode = state.settings.view_mode
+                state.show_hidden = state.settings.show_hidden
+                state.show_preview = state.settings.show_preview
             },
             .None => (),
         }
@@ -1618,12 +2506,28 @@ pub fn main() -> u8 {
         state.tabs.push(ExplorerTab { id: 1, path: home.clone(), label: tab_label(home) })
         reload(mut state)
 
-        let sh = ui.Window.open(1280.0, 820.0, "Crippled", .Dark, ui.SurfaceMode.Standard {})
+        let sh = ui.Window.open(1280.0, 820.0, "Crippled", if state.settings.background == "light" { .Light } else { .Dark }, ui.SurfaceMode.Standard {})
         if !sh.is_open() { return 2u8 }
         defer sh.close()
         state.host = sh.host_handle()
+        let _ = ui.WindowHost.set_theme(state.host, if state.settings.background == "light" { 1u64 } else { 0u64 })
+        refresh_icon_preview(mut state)
+        // Material Icon Theme (MIT). Found relative to the folder run.ps1 starts in.
+        let names = "folder-base document image video audio zip exe pdf word table powerpoint markdown json javascript typescript python rust console html css c cpp java go font disc ui/house-10185983 ui/house-3129201 ui/house-15764028 ui/hard-drive-10185983 ui/hard-drive-3129201 ui/hard-drive-15764028 ui/pin-10185983 ui/pin-3129201 ui/pin-15764028 ui/monitor-10185983 ui/monitor-3129201 ui/monitor-15764028 ui/download-10185983 ui/download-3129201 ui/download-15764028 ui/file-text-10185983 ui/file-text-3129201 ui/file-text-15764028 ui/image-10185983 ui/image-3129201 ui/image-15764028 ui/music-10185983 ui/music-3129201 ui/music-15764028 ui/film-10185983 ui/film-3129201 ui/film-15764028 ui/settings-5659754 ui/settings-10133937 ui/settings-15527667 ui/arrow-left-10133937 ui/arrow-left-15527667 ui/arrow-left-5659754 ui/arrow-right-10133937 ui/arrow-right-15527667 ui/arrow-right-5659754 ui/arrow-up-10133937 ui/arrow-up-15527667 ui/arrow-up-5659754 ui/arrow-up-down-10133937 ui/arrow-up-down-15527667 ui/arrow-up-down-5659754 ui/clipboard-10133937 ui/clipboard-15527667 ui/clipboard-5659754 ui/copy-10133937 ui/copy-15527667 ui/copy-5659754 ui/download-10133937 ui/download-15527667 ui/download-5017087 ui/download-5659754 ui/eye-10133937 ui/eye-15527667 ui/eye-5659754 ui/file-plus-10133937 ui/file-plus-15527667 ui/file-plus-5659754 ui/file-text-10133937 ui/file-text-15527667 ui/file-text-5017087 ui/file-text-5659754 ui/film-10133937 ui/film-15527667 ui/film-5017087 ui/film-5659754 ui/folder-plus-10133937 ui/folder-plus-15527667 ui/folder-plus-5659754 ui/hard-drive-10133937 ui/hard-drive-15527667 ui/hard-drive-5017087 ui/hard-drive-5659754 ui/house-10133937 ui/house-15527667 ui/house-5017087 ui/house-5659754 ui/image-10133937 ui/image-15527667 ui/image-5017087 ui/image-5659754 ui/layout-grid-10133937 ui/layout-grid-15527667 ui/layout-grid-5659754 ui/list-10133937 ui/list-15527667 ui/list-5659754 ui/monitor-10133937 ui/monitor-15527667 ui/monitor-5017087 ui/monitor-5659754 ui/music-10133937 ui/music-15527667 ui/music-5017087 ui/music-5659754 ui/panel-right-10133937 ui/panel-right-15527667 ui/panel-right-5659754 ui/pencil-10133937 ui/pencil-15527667 ui/pencil-5659754 ui/pin-10133937 ui/pin-15527667 ui/pin-5017087 ui/pin-5659754 ui/plus-10133937 ui/plus-15527667 ui/plus-5659754 ui/refresh-cw-10133937 ui/refresh-cw-15527667 ui/refresh-cw-5659754 ui/rows-3-10133937 ui/rows-3-15527667 ui/rows-3-5659754 ui/scissors-10133937 ui/scissors-15527667 ui/scissors-5659754 ui/search-10133937 ui/search-15527667 ui/search-5659754 ui/trash-2-10133937 ui/trash-2-15527667 ui/trash-2-16739179 ui/trash-2-5659754 ui/x-10133937 ui/x-15527667 ui/x-5659754".split(" ")
+        for i in 0..names.len() {
+            let key = "assets/icons/${names[i]}.png"
+            let data = std.sys.Env.var("LOCALAPPDATA") ?? "."
+            let installed = std.path.join_in(std.path.host_flavor(), data, "Crippled/${key}")
+            let picture = load_picture(state.host, installed, 0i64, 0u64, 96u32)
+            if picture.id.is_none() { picture = load_picture(state.host, key.clone(), 0i64, 0u64, 96u32) }
+            picture.path = key
+            state.file_icons.push(picture)
+        }
+        load_shortcut_icons(mut state)
         let scene = ui.Scene.new<Msg>(1280.0, 820.0)
         sh.run_with(mut scene, mut state, 16u64, draw, on)
+        release_picture(state.host, state.icon_preview)
+        drop_pictures(state.host, state.file_icons)
         0u8
     }
 }

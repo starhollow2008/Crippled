@@ -39,6 +39,107 @@ test "loopback API lists a directory with file metadata" {
     }
 }
 
+test "folder size API calculates nested content and reuses its cache" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, Explorer.Local("/crippled-folder-size.db"), Explorer.Http.App, http.Call.Loopback } {
+        std.sys.Fs.create_dir("/size-root")?
+        std.sys.Fs.create_dir("/size-root/one")?
+        std.sys.Fs.create_dir("/size-root/one/two")?
+        std.sys.write_text("/size-root/top.txt", "12345")?
+        std.sys.write_text("/size-root/one/nested.txt", "1234567")?
+        std.sys.write_text("/size-root/one/two/deep.txt", "123")?
+        let api = Explorer.Http.Client { base: "http://local" }
+        let started = api.folder_size(explorer_core.FolderSizeRequest { path: "/size-root", refresh: false })?
+        assert started.state == "queued"
+        let result = api.folder_size_status(started.job_id)?
+        assert result.state == "complete"
+        assert result.bytes == 15
+        assert result.files_seen == 3
+        assert result.dirs_seen == 3
+        let cached = api.folder_size(explorer_core.FolderSizeRequest { path: "/size-root", refresh: false })?
+        assert cached.cached
+        assert cached.state == "complete"
+        assert cached.bytes == 15
+    }
+}
+
+test "folder size refresh recomputes cached totals" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, Explorer.Local("/crippled-folder-size-refresh.db"), Explorer.Http.App, http.Call.Loopback } {
+        std.sys.Fs.create_dir("/refresh-root")?
+        std.sys.Fs.create_dir("/refresh-root/nested")?
+        std.sys.write_text("/refresh-root/nested/one.txt", "123")?
+        let api = Explorer.Http.Client { base: "http://local" }
+        let started = api.folder_size(explorer_core.FolderSizeRequest { path: "/refresh-root", refresh: false })?
+        let first = api.folder_size_status(started.job_id)?
+        assert first.state == "complete"
+        assert first.bytes == 3
+        std.sys.write_text("/refresh-root/nested/two.txt", "123456")?
+        let cached = api.folder_size(explorer_core.FolderSizeRequest { path: "/refresh-root", refresh: false })?
+        assert cached.cached
+        assert cached.bytes == 3
+        let refreshed = api.folder_size(explorer_core.FolderSizeRequest { path: "/refresh-root", refresh: true })?
+        assert refreshed.state == "queued"
+        let second = api.folder_size_status(refreshed.job_id)?
+        assert second.state == "complete"
+        assert second.bytes == 9
+    }
+}
+
+test "folder size status advances large folder trees over bounded batches" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, Explorer.Local("/crippled-folder-size-batches.db"), Explorer.Http.App, http.Call.Loopback } {
+        std.sys.Fs.create_dir("/batch-root")?
+        for i in 0..10u64 {
+            let child = "/batch-root/dir-${i}"
+            std.sys.Fs.create_dir(child.clone())?
+            std.sys.write_text("${child}/file.txt", "x")?
+        }
+        let api = Explorer.Http.Client { base: "http://local" }
+        let started = api.folder_size(explorer_core.FolderSizeRequest { path: "/batch-root", refresh: false })?
+        let first = api.folder_size_status(started.job_id)?
+        assert first.state == "running"
+        assert first.dirs_seen == 8
+        let second = api.folder_size_status(started.job_id)?
+        assert second.state == "complete"
+        assert second.bytes == 10
+        assert second.files_seen == 10
+        assert second.dirs_seen == 11
+    }
+}
+
+test "folder size skips symlink targets" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, Explorer.Local("/crippled-folder-size-symlink.db"), Explorer.Http.App, http.Call.Loopback } {
+        std.sys.Fs.create_dir("/size-link-root")?
+        std.sys.Fs.create_dir("/size-link-outside")?
+        std.sys.write_text("/size-link-outside/target.txt", "outside-bytes")?
+        let linked = try std.sys.Fs.symlink("/size-link-outside/target.txt", "/size-link-root/escape.txt")
+        if linked is .Ok(_) {
+            let api = Explorer.Http.Client { base: "http://local" }
+            let started = api.folder_size(explorer_core.FolderSizeRequest { path: "/size-link-root", refresh: false })?
+            let result = api.folder_size_status(started.job_id)?
+            assert result.state == "complete"
+            assert result.bytes == 0
+            assert result.files_seen == 0
+        }
+    }
+}
+
+test "folder size caps entry work per status poll" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, Explorer.Local("/crippled-folder-size-entry-cap.db"), Explorer.Http.App, http.Call.Loopback } {
+        std.sys.Fs.create_dir("/entry-cap-root")?
+        for i in 0..513u64 {
+            std.sys.write_text("/entry-cap-root/file-${i}.txt", "x")?
+        }
+        let api = Explorer.Http.Client { base: "http://local" }
+        let started = api.folder_size(explorer_core.FolderSizeRequest { path: "/entry-cap-root", refresh: false })?
+        let first = api.folder_size_status(started.job_id)?
+        assert first.state == "running"
+        assert first.files_seen == 512
+        let second = api.folder_size_status(started.job_id)?
+        assert second.state == "complete"
+        assert second.files_seen == 513
+        assert second.bytes == 513
+    }
+}
+
 test "explicitly indexed roots and completed scan generations persist" {
     provide { std.sys.MemFs, Explorer.Local("/crippled-roots.db"), Explorer.Http.App, http.Call.Loopback } {
         std.sys.Fs.create_dir("/registered-root")?

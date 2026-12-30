@@ -10,7 +10,21 @@ pub struct Picture {
     pub h: u32,
 }
 
+pub struct AnimatedFrame {
+    pub id: ui.ImageId,
+    pub w: u32,
+    pub h: u32,
+}
+
 const MAX_IMAGE_BYTES: u64 = 40u64 * 1024u64 * 1024u64
+const MAX_GIF_FRAMES: u64 = 48u64
+const MAX_GIF_DECODED_PIXELS: u64 = 48_000_000u64
+
+pub fn gif_frame_allowed(w: u32, h: u32, total_pixels: u64) -> bool {
+    let pixels = w.to_u64() * h.to_u64()
+    pixels > 0u64 && pixels <= 10_000_000u64 && total_pixels <= MAX_GIF_DECODED_PIXELS
+        && pixels <= MAX_GIF_DECODED_PIXELS - total_pixels
+}
 
 /// Decodes `path`, shrinks it to fit `edge` pixels and uploads it.
 pub fn load_picture(host: u64, path: str, modified_ns: i64, size: u64, edge: u32) -> Picture needs { std.sys.Fs, ui.WindowHost } {
@@ -25,6 +39,34 @@ pub fn load_picture(host: u64, path: str, modified_ns: i64, size: u64, edge: u32
     }
     let raw = ui.WindowHost.image(host, 0u64, small.pixels.view_of(), w.to_u64(), h.to_u64())
     Picture { path: path.clone(), modified_ns, id: ui.ImageId { raw: raw.to_u32() }, w, h }
+}
+
+pub fn load_gif_frames(host: u64, path: str, size: u64, edge: u32) -> Vec<AnimatedFrame> needs { std.sys.Fs, ui.WindowHost } {
+    let frames: Vec<AnimatedFrame> = []
+    if host == 0u64 || size == 0u64 || size > MAX_IMAGE_BYTES { return frames }
+    let bytes = std.sys.Fs.read(path) catch { _ => return frames }
+    let reader = image.gif_open(bytes.view_of(), image.Caps { max_pixels: 10_000_000u64, max_chunks: 20_000u64 }) catch { _ => return frames }
+    let total_pixels = 0u64
+    while frames.len() < MAX_GIF_FRAMES {
+        let frame = image.gif_next(bytes.view_of(), mut reader) catch { _ => break }
+        let .Some(_) = frame else { break }
+        let composed = image.GifReader.frame(reader)
+        let pixels = composed.w.to_u64() * composed.h.to_u64()
+        if !gif_frame_allowed(composed.w, composed.h, total_pixels) { break }
+        total_pixels += pixels
+        let (w, h) = fit_size(composed.w, composed.h, edge)
+        let small = if w == composed.w && h == composed.h { image.Image { w: composed.w, h: composed.h, pixels: composed.pixels.clone() } }
+            else { image.resize(composed, w, h) catch { _ => break } }
+        let raw = ui.WindowHost.image(host, 0u64, small.pixels.view_of(), w.to_u64(), h.to_u64())
+        if raw == 0u64 { break }
+        frames.push(AnimatedFrame { id: ui.ImageId { raw: raw.to_u32() }, w, h })
+    }
+    frames
+}
+
+pub fn release_animated_frames(host: u64, frames: Vec<AnimatedFrame>) needs { ui.WindowHost } {
+    if host == 0u64 { return }
+    for frame in frames { if !frame.id.is_none() { let _ = ui.WindowHost.release_image(host, frame.id.raw.to_u64()) } }
 }
 
 pub fn fit_size(w: u32, h: u32, edge: u32) -> (u32, u32) {
@@ -44,5 +86,6 @@ pub fn release_picture(host: u64, picture: Picture) needs { ui.WindowHost } {
 pub fn load_text(path: str, size: u64) -> str needs { std.sys.Fs } {
     if size > 512u64 * 1024u64 { return "" }
     let bytes = std.sys.Fs.read(path) catch { _ => return "" }
-    text_preview(bytes.view_of(), 24u64) ?? ""
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch { _ => return "" }
+    format_text_preview(path, text) ?? ""
 }

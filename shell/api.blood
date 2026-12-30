@@ -37,6 +37,14 @@ pub service Explorer {
     @http.query_params(path: "path")
     fn list(path: str) -> explorer_core.DirectoryListing
 
+    @http.post(path: "/api/v1/folder-size", status: 202)
+    @http.body(request)
+    fn folder_size(request: explorer_core.FolderSizeRequest) -> explorer_core.FolderSizeResponse
+
+    @http.get(path: "/api/v1/folder-size/status")
+    @http.query_params(job_id: "job_id")
+    fn folder_size_status(job_id: i64) -> explorer_core.FolderSizeResponse
+
     @http.post(path: "/api/v1/index", status: 202)
     @http.body(request)
     fn index(request: explorer_core.RootRequest) -> explorer_core.IndexSummary
@@ -186,6 +194,28 @@ layer Explorer.Local(move db_path: str): Explorer needs { std.sys.Fs } {
             entries: results,
             error: .None,
         }
+    }
+
+    fn folder_size(request: explorer_core.FolderSizeRequest) -> explorer_core.FolderSizeResponse {
+        let db = bsqlite.Database.open_rw(db_path) catch {
+            _ => return folder_size_response(0, request.path, "unavailable", 0, 0, 0, 1, false)
+        }
+        defer bsqlite.Database.close(move db)
+        let _ = ensure_schema(mut db) catch {
+            _ => return folder_size_response(0, request.path, "unavailable", 0, 0, 0, 1, false)
+        }
+        start_folder_size(mut db, request)
+    }
+
+    fn folder_size_status(job_id: i64) -> explorer_core.FolderSizeResponse {
+        let db = bsqlite.Database.open_rw(db_path) catch {
+            _ => return folder_size_response(job_id, "", "unavailable", 0, 0, 0, 1, false)
+        }
+        defer bsqlite.Database.close(move db)
+        let _ = ensure_schema(mut db) catch {
+            _ => return folder_size_response(job_id, "", "unavailable", 0, 0, 0, 1, false)
+        }
+        advance_folder_size(mut db, job_id)
     }
 
     fn index(request: explorer_core.RootRequest) -> explorer_core.IndexSummary {
