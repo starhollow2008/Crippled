@@ -11,6 +11,8 @@ enum Msg {
     OpenSettings,
     SettingsTab(u64),
     SetTheme(str),
+    SetEmbedUrl(str),
+    SetEmbedModel(str),
     ResetSettings,
     Unpin(str),
     OpenRepo,
@@ -537,8 +539,10 @@ priv fn draw_settings(s: State, mut v: ui.View<Msg>) {
         v.col("settings-nav", ui.Box { w: .Fixed(220.0), h: .Fill, gap: 3.0, pad: ui.Insets.all(12.0), style: side }) { mut v =>
             nav_item(s, mut v, "settings-back", .Back, "Back to files", false, .CloseSettings)
             section(s, mut v, "heading", "SETTINGS")
-            let names = ["Appearance", "Files and view", "Quick access", "Shortcuts", "About"]
-            for i in 0..5u64 {
+            let names = ["Appearance", "Files and view", "Quick access", "Shortcuts", "About", "Indexing and search"]
+            let order = [0u64, 1u64, 5u64, 2u64, 3u64, 4u64]
+            for n in 0..6u64 {
+                let i = order[n]
                 v.row_ix(i, ui.Box { w: .Fill }) { mut v =>
                     nav_item(s, mut v, "tab", .Settings, names[i], s.settings_tab == i, .SettingsTab(i))
                 }
@@ -591,6 +595,20 @@ priv fn draw_settings(s: State, mut v: ui.View<Msg>) {
                 }
                 card(s, mut v, "preview", "Details pane", "Preview of the selected item.") { mut v =>
                     chip(s, mut v, 0u64, if s.show_preview { "On" } else { "Off" }, s.show_preview, .TogglePreview)
+                }
+            } else if s.settings_tab == 5u64 {
+                v.text("h", "Indexing and search", title)
+                let folder = if s.current_path == THIS_PC { "Open a folder first." } else { shorten(s.current_path, 60u64) }
+                card(s, mut v, "index", "Index the current folder", folder) { mut v => chip(s, mut v, 0u64, "Index now", false, .IndexRoot) }
+                if !s.status.is_empty() { v.text("result", s.status, muted) }
+                if !s.error.is_empty() { v.text("problem", s.error, muted) }
+                v.text("db", "The index is stored in %LOCALAPPDATA%\\Crippled\\index.db. Press Enter in the search box to search it.", muted)
+                let field = v.style(ui.Style { bg: .Some(hex(theme_color(s, BG))), color: .Some(hex(theme_color(s, INK))), border_w: 1.0, border: .Some(hex(theme_color(s, BORDER))), radius: 8.0, pad: ui.Insets.xy(10.0, 4.0) })
+                card(s, mut v, "embed-url", "Embedding endpoint", "Saved for later: Crippled does not generate embeddings yet.") { mut v =>
+                    v.field("url", "http://127.0.0.1:8080/v1", s.settings.embed_url, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: field }, { move value => .SetEmbedUrl(move value) })
+                }
+                card(s, mut v, "embed-model", "Embedding model", "Saved for later, like the endpoint.") { mut v =>
+                    v.field("model", "Model name", s.settings.embed_model, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: field }, { move value => .SetEmbedModel(move value) })
                 }
             } else if s.settings_tab == 2u64 {
                 v.text("h", "Quick access", title)
@@ -775,17 +793,21 @@ priv fn update_shortcut_icons(s: State) needs { std.sys.Process, std.sys.Env, st
     let data = std.sys.Env.var("LOCALAPPDATA") ?? return
     let suffix = if s.settings.icon_transparent { "-transparent" } else { "" }
     let icon = std.path.join_in(std.path.host_flavor(), data, "Crippled\\branding\\icon-${appearance_icon_variant(s.settings.appearance_mode)}${suffix}.ico").replace("'", "''")
-    let script = "$$w = New-Object -ComObject WScript.Shell; $$dirs = @((Join-Path $$env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar'), [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop')); Get-ChildItem -LiteralPath $$dirs -Filter *.lnk -ErrorAction SilentlyContinue | ForEach-Object { $$l = $$w.CreateShortcut($$_.FullName); if ($$l.TargetPath -like '*\\crippled.exe') { $$l.IconLocation = '${icon},0'; $$l.Save() } }; ie4uinit.exe -show"
-    let _ = run_powershell(script)
+    let script = "$$w = New-Object -ComObject WScript.Shell; $$dirs = @((Join-Path $$env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar'), [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop')); Get-ChildItem -LiteralPath $$dirs -Filter *.lnk -ErrorAction SilentlyContinue | ForEach-Object { $$l = $$w.CreateShortcut($$_.FullName); if ($$l.TargetPath -like '*\\crippled.exe') { $$l.IconLocation = '${icon},0'; $$l.Save() } }; Add-Type -Namespace W -Name U -MemberDefinition '[DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern System.IntPtr LoadImage(System.IntPtr h, string n, uint t, int x, int y, uint f); [DllImport(\"user32.dll\")] public static extern System.IntPtr SendMessage(System.IntPtr h, uint m, System.IntPtr w, System.IntPtr l); [DllImport(\"shell32.dll\")] public static extern void SHChangeNotify(int e, uint f, System.IntPtr a, System.IntPtr b);'; [W.U]::SHChangeNotify(0x08000000, 0, 0, 0); $$big = [W.U]::LoadImage(0, '${icon}', 1, 32, 32, 16); $$small = [W.U]::LoadImage(0, '${icon}', 1, 16, 16, 16); $$app = @(); for ($$i = 0; $$i -lt 50 -and -not $$app; $$i++) { Start-Sleep -Milliseconds 200; $$app = @(Get-Process crippled, crippled-desktop -ErrorAction SilentlyContinue | Where-Object MainWindowHandle) }; foreach ($$p in $$app) { $$null = [W.U]::SendMessage($$p.MainWindowHandle, 128, 1, $$big); $$null = [W.U]::SendMessage($$p.MainWindowHandle, 128, 0, $$small) }; if ($$app) { Wait-Process -Id $$app.Id }"
+    let _ = spawn_hidden_powershell(script)
 }
 
-/// The Windows Properties dialog. Its PowerShell host is detached so the window stays usable.
 priv fn show_native_properties(path: str) -> bool needs { std.sys.Process } {
     let quoted = path.replace("'", "''")
     let script = "$$p = '${quoted}'; $$sh = New-Object -ComObject Shell.Application; $$dir = [IO.Path]::GetDirectoryName($$p); $$item = if ($$dir) { $$sh.NameSpace($$dir).ParseName([IO.Path]::GetFileName($$p)) } else { $$sh.NameSpace(17).ParseName($$p) }; $$item.InvokeVerb('properties'); Start-Sleep -Seconds 900"
+    spawn_hidden_powershell(script)
+}
+
+/// Detached, so the helper never blocks the window.
+priv fn spawn_hidden_powershell(script: str) -> bool needs { std.sys.Process } {
     let command = std.sys.command("powershell.exe")
     for part in ["-NoProfile", "-WindowStyle", "Hidden", "-Command"] { std.sys.arg(mut command, part.clone()) }
-    std.sys.arg(mut command, script)
+    std.sys.arg(mut command, script.clone())
     let options = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null,
         own_group: false, reset_sigpipe: false, detached: true,
@@ -2112,6 +2134,8 @@ priv fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<
         .ToggleSettings => s.settings_open = true,
         .OpenSettings => s.settings_open = true,
         .SettingsTab(tab) => s.settings_tab = tab,
+        .SetEmbedUrl(value) => { s.settings.embed_url = value; persist_preferences(mut s) },
+        .SetEmbedModel(value) => { s.settings.embed_model = value; persist_preferences(mut s) },
         .SetTheme(theme) => { s.settings.theme = theme; persist_preferences(mut s) },
         .Unpin(path) => toggle_pin(mut s, path),
         .OpenRepo => { if !open_file("https://github.com/starhollow2008/Crippled") { s.error = "The page could not be opened." } },
