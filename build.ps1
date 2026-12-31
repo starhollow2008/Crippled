@@ -28,8 +28,8 @@ if (Test-Path -LiteralPath $settingsPath) {
 }
 $iconVariant = switch ($appearanceMode) {
     'light' { 'dawn' }
-    'true_black' { 'noon' }
-    default { 'dusk' }
+    'true_black' { 'dusk' }
+    default { 'noon' }
 }
 $iconSuffix = if ($iconTransparent) { '-transparent' } else { '' }
 $iconPath = Join-Path $PSScriptRoot "assets\branding\icon-$iconVariant$iconSuffix.ico"

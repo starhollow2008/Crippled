@@ -69,7 +69,7 @@ pub fn paste_paths(sources: [str], folder: str, cut: bool) -> PasteOutcome needs
             break
         }
         let name = tab_label(source)
-        let parent = std.path.parent(source) catch { _ => "" }
+        let parent = std.path.parent_in(std.path.host_flavor(), source) catch { _ => "" }
         let same_folder = std.text.lower(normalized(parent)) == std.text.lower(normalized(folder))
         if cut && same_folder { continue }
         if !valid_destination(source, folder) {

@@ -89,5 +89,16 @@ priv fn glyph_name(glyph: Glyph) -> str {
 }
 
 fn glyph_icon(mut v: ui.View<Msg>, icons: Vec<Picture>, key: str, glyph: Glyph, ink: u32) {
-    show_icon(mut v, icons, key, "assets/icons/ui/${glyph_name(glyph)}-${ink}.png", 16.0)
+    let wanted = "assets/icons/ui/${glyph_name(glyph)}-${ink}.png"
+    for i in 0..icons.len() {
+        if icons[i].path == wanted && !icons[i].id.is_none() {
+            show_icon(mut v, icons, key, wanted, 16.0)
+            return
+        }
+    }
+    // Icons are pre-tinted, so use the nearest shipped tint: dark on light, pale on dark.
+    let sum = ((ink >> 16u32) & 255u32) + ((ink >> 8u32) & 255u32) + (ink & 255u32)
+    let near: u32 = if ink == 0xaaaaaau32 || ink == 0x777777u32 || ink == 0xb4bdcbu32 { 10133937u32 }
+        else if sum < 420u32 { 5659754u32 } else { 15527667u32 }
+    show_icon(mut v, icons, key, "assets/icons/ui/${glyph_name(glyph)}-${near}.png", 16.0)
 }

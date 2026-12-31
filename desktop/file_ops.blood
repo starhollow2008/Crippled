@@ -115,7 +115,7 @@ priv fn path_exists(path: str) -> Option<bool> needs { std.sys.Fs } {
 pub fn rename_entry(path: str, new_name: str) -> FileOpResult needs { std.sys.Fs } {
     if !valid_operation_path(path) { return failed("Choose a valid non-root path.") }
     if !valid_leaf_name(new_name) { return failed("Enter a valid file or folder name.") }
-    let parent = std.path.parent(path) catch { _ => return failed("The selected path has no parent folder.") }
+    let parent = std.path.parent_in(std.path.host_flavor(), path) catch { _ => return failed("The selected path has no parent folder.") }
     let target = destination_path(parent, new_name)
     match path_exists(target) {
         .Some(true) => return failed("An item with that name already exists."),

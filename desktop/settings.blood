@@ -11,6 +11,9 @@ pub struct Settings {
     pub show_hidden: bool = false,
     pub show_preview: bool = true,
     pub icon_transparent: bool = true,
+    pub theme: str = "default",
+    pub sort: str = "Name",
+    pub sort_descending: bool = false,
 }
 
 /// Location shared by desktop preferences and other per-user app data.
@@ -22,7 +25,7 @@ pub fn settings_path(local_app_data: str) -> str {
 
 /// Icon artwork direction associated with each appearance preset.
 pub fn appearance_icon_variant(mode: str) -> str {
-    match mode { "light" => "dawn", "true_black" => "noon", _ => "dusk" }
+    match mode { "light" => "dawn", "true_black" => "dusk", _ => "noon" }
 }
 
 /// Packaged PNG artwork selected by appearance mode and transparency preference.
@@ -72,6 +75,9 @@ pub fn parse_settings(contents: str) -> Settings {
         if value == "show_hidden=false" { settings.show_hidden = false }
         if value == "show_preview=true" { settings.show_preview = true }
         if value == "show_preview=false" { settings.show_preview = false }
+        for name in ["default", "midnight", "nord", "dracula", "gruvbox", "sand"] { if value == "theme=${name}" { settings.theme = name.clone() } }
+        for name in ["Name", "Type", "Size", "Date"] { if value == "sort=${name}" { settings.sort = name.clone() } }
+        if value == "sort_descending=true" { settings.sort_descending = true }
         if value == "icon_transparent=true" { settings.icon_transparent = true }
         if value == "icon_transparent=false" { settings.icon_transparent = false }
     }
@@ -86,11 +92,11 @@ pub fn load_settings(file: str) -> Settings needs { std.sys.Fs } {
 
 pub fn save_settings(file: str, settings: Settings) -> bool needs { std.sys.Fs } {
     if file.is_empty() { return false }
-    let folder = std.path.parent(file) catch { _ => return false }
+    let folder = std.path.parent_in(std.path.host_flavor(), file) catch { _ => return false }
     let view = match settings.view_mode { .Details => "details", .List => "list", .Tiles => "tiles", .LargeIcons => "icons" }
     try {
         std.sys.Fs.make_dir_all(folder)?
-        std.sys.Fs.write(file, std.bytes.of_str("appearance_mode=${settings.appearance_mode}\naccent=${settings.accent}\nbackground=${settings.background}\nforeground=${settings.foreground}\ncontrast=${settings.contrast}\nview=${view}\nshow_hidden=${settings.show_hidden}\nshow_preview=${settings.show_preview}\nicon_transparent=${settings.icon_transparent}\n"))?
+        std.sys.Fs.write(file, std.bytes.of_str("appearance_mode=${settings.appearance_mode}\naccent=${settings.accent}\nbackground=${settings.background}\nforeground=${settings.foreground}\ncontrast=${settings.contrast}\nview=${view}\nshow_hidden=${settings.show_hidden}\nshow_preview=${settings.show_preview}\nicon_transparent=${settings.icon_transparent}\ntheme=${settings.theme}\nsort=${settings.sort}\nsort_descending=${settings.sort_descending}\n"))?
         true
     } catch { _ => false }
 }
