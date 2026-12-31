@@ -1,0 +1,19 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- Per-user install into %LOCALAPPDATA%\Crippled, where the app already looks for its files. -->
+  <Package Name="Crippled" Manufacturer="Starhollow" Version="$(Version)" Scope="perUser" UpgradeCode="7C1B6F0E-3A52-4E0B-9C4D-2F8A5B9E6D17">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Crippled is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="Crippled" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Main">
+      <Component Directory="INSTALLFOLDER" Guid="B4E2A9C1-6D73-4F58-8A1E-0C9D3B7F2E64">
+        <File Source="$(Stage)\crippled.exe">
+          <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="Crippled" WorkingDirectory="INSTALLFOLDER" />
+        </File>
+      </Component>
+      <Files Directory="INSTALLFOLDER" Include="$(Stage)\files\**" />
+    </Feature>
+  </Package>
+</Wix>
